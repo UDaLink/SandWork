@@ -1,0 +1,57 @@
+name: Feature request
+description: Propose a new capability or an improvement to SandWork.
+title: "feat: "
+labels: ["enhancement", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        SandWork has a few non-negotiable invariants: source files are read-only until an explicit Push, the local guard can never be bypassed, and one feature uses one name everywhere (see `docs/terminology.md`). Requests that conflict with these will be declined.
+  - type: checkboxes
+    id: preflight
+    attributes:
+      label: Preflight
+      options:
+        - label: I searched existing issues and did not find a duplicate.
+          required: true
+        - label: This request keeps the safety invariants intact.
+          required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem are you trying to solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered (optional)
+    validations:
+      required: false
+  - type: dropdown
+    id: scope
+    attributes:
+      label: Scope
+      options:
+        - Core library (SandWorkKit)
+        - App UI / interaction
+        - Document formats
+        - AI providers
+        - Voice
+        - Extensibility / plugins
+        - Docs / tooling
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: How would we know it is done?
+      description: Describe the acceptance criteria you have in mind, including any performance expectations.
+    validations:
+      required: false

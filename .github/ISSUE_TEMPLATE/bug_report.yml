@@ -1,0 +1,79 @@
+name: Bug report
+description: Report a reproducible defect in SandWork (not a security vulnerability).
+title: "bug: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug. Please do **not** include API keys, private document contents, or personal file paths you do not want to share publicly. Security issues must be reported privately — see [SECURITY.md](../SECURITY.md).
+  - type: checkboxes
+    id: preflight
+    attributes:
+      label: Preflight
+      options:
+        - label: I searched existing issues and did not find a duplicate.
+          required: true
+        - label: This is not a security vulnerability (those go through SECURITY.md).
+          required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: A clear description of the observed behavior, including any error messages shown in SandWork.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect to happen?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Create a workspace and reference a file ...
+        2. Select the file and ask the AI to ...
+        3. Click ...
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Workspace, import or versions
+        - Push to source
+        - Rule guard or safety
+        - AI providers or chat
+        - Documents (DOCX / XLSX / PPTX / PDF)
+        - Voice or hands-free mode
+        - UI / interaction
+        - Build, tooling or docs
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: SandWork version or commit
+      placeholder: "0.1.0 or commit SHA"
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version and Mac model
+      placeholder: "macOS 26.x, Apple silicon / Intel"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or screenshots (optional)
+      description: Redact API keys, document contents and personal information first.
+      render: text
+    validations:
+      required: false

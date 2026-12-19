@@ -1,0 +1,54 @@
+name: SandWork
+options:
+  bundleIdPrefix: dev.sandwork
+  deploymentTarget:
+    macOS: "26.0"
+  createIntermediateGroups: true
+  groupSortPosition: top
+
+packages:
+  SandWorkKit:
+    path: Packages/SandWorkKit
+
+targets:
+  SandWork:
+    type: application
+    platform: macOS
+    sources:
+      - path: App/SandWork
+    dependencies:
+      - package: SandWorkKit
+        product: SandWorkKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.sandwork.SandWork
+        PRODUCT_NAME: SandWork
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.0"
+        MACOSX_DEPLOYMENT_TARGET: "26.0"
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: "-"
+        DEVELOPMENT_TEAM: ""
+        ENABLE_HARDENED_RUNTIME: YES
+        COMBINE_HIDPI_IMAGES: YES
+        ENABLE_PREVIEWS: YES
+        SWIFT_STRICT_CONCURRENCY: minimal
+    info:
+      path: App/SandWork/Info.plist
+      properties:
+        CFBundleDisplayName: SandWork
+        CFBundleName: SandWork
+        CFBundleShortVersionString: "0.1.0"
+        CFBundleVersion: "1"
+        LSMinimumSystemVersion: "26.0"
+        LSApplicationCategoryType: public.app-category.productivity
+        NSPrincipalClass: NSApplication
+        NSHighResolutionCapable: true
+        NSMicrophoneUsageDescription: "SandWork 使用麦克风进行本地语音输入，把您的语音转写为文字。音频不会离开本机。"
+        NSSpeechRecognitionUsageDescription: "SandWork 使用端侧语音识别把语音转写为文字，音频不会离开本机。"
+        NSHumanReadableCopyright: "Copyright © 2026 The SandWork Authors. Licensed under Apache-2.0."
+        NSDesktopFolderUsageDescription: "SandWork 需要读取您选择引用的桌面文件（只读拷贝到工作区，不改动源文件）。"
+        NSDocumentsFolderUsageDescription: "SandWork 需要读取您选择引用的文稿文件（只读拷贝到工作区，不改动源文件）。"
+        NSDownloadsFolderUsageDescription: "SandWork 需要读取您选择引用的下载文件（只读拷贝到工作区，不改动源文件）。"
+        NSRemovableVolumesUsageDescription: "SandWork 需要读取您选择引用的外部磁盘文件（只读拷贝到工作区，不改动源文件）。"
