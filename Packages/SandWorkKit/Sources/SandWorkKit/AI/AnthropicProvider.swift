@@ -115,7 +115,20 @@ public struct AnthropicProvider: AIProvider {
         for message in messages where message.role != .system {
             switch message.role {
             case .user:
-                appendBlocks([["type": "text", "text": message.content]], role: "user", to: &encoded)
+                var userBlocks: [[String: Any]] = [["type": "text", "text": message.content]]
+                if let images = message.images, !images.isEmpty {
+                    for image in images {
+                        userBlocks.append([
+                            "type": "image",
+                            "source": [
+                                "type": "base64",
+                                "media_type": image.mimeType,
+                                "data": image.base64
+                            ]
+                        ])
+                    }
+                }
+                appendBlocks(userBlocks, role: "user", to: &encoded)
             case .assistant:
                 var contentBlocks: [[String: Any]] = []
                 if !message.content.isEmpty {
@@ -131,11 +144,32 @@ public struct AnthropicProvider: AIProvider {
                 }
                 appendBlocks(contentBlocks, role: "assistant", to: &encoded)
             case .tool:
-                appendBlocks([[
-                    "type": "tool_result",
-                    "tool_use_id": message.toolCallID ?? "",
-                    "content": message.content
-                ]], role: "user", to: &encoded)
+                if let images = message.images, !images.isEmpty {
+                    var blocks: [[String: Any]] = [
+                        ["type": "text", "text": message.content.isEmpty ? "（附带截图）" : message.content]
+                    ]
+                    for image in images {
+                        blocks.append([
+                            "type": "image",
+                            "source": [
+                                "type": "base64",
+                                "media_type": image.mimeType,
+                                "data": image.base64
+                            ]
+                        ])
+                    }
+                    appendBlocks([[
+                        "type": "tool_result",
+                        "tool_use_id": message.toolCallID ?? "",
+                        "content": blocks
+                    ]], role: "user", to: &encoded)
+                } else {
+                    appendBlocks([[
+                        "type": "tool_result",
+                        "tool_use_id": message.toolCallID ?? "",
+                        "content": message.content
+                    ]], role: "user", to: &encoded)
+                }
             case .system:
                 break
             }

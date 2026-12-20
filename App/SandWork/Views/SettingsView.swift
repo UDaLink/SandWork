@@ -47,7 +47,7 @@ private struct ModelSettingsView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(provider.name)
                                 .font(.callout.weight(.medium))
-                            Text("\(provider.kind.displayName) · \(provider.model) · \(provider.baseURL)")
+                            Text("\(provider.kind.displayName) · \(provider.model) · \(provider.baseURL)\(provider.effectiveSupportsVision ? " · 支持图片" : "")")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
@@ -88,6 +88,33 @@ private struct ModelSettingsView: View {
                 Text("选中一行即可设为当前模型提供商")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
+            }
+
+            Divider()
+
+            HStack(alignment: .center, spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("最大工具调用轮数")
+                        .font(.callout.weight(.medium))
+                    Text("单次回复中允许的最大工具调用轮数，达到上限后任务停止。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 8)
+                TextField("", value: Binding(
+                    get: { model.settings.maxToolIterations },
+                    set: { model.setMaxToolIterations($0) }
+                ), format: .number)
+                .frame(width: 72)
+                .multilineTextAlignment(.trailing)
+                .textFieldStyle(.roundedBorder)
+                .help("最大工具调用轮数")
+                Stepper("", value: Binding(
+                    get: { model.settings.maxToolIterations },
+                    set: { model.setMaxToolIterations($0) }
+                ), in: AppSettings.maxToolIterationsRange, step: 10)
+                .labelsHidden()
+                .help("最大工具调用轮数")
             }
         }
         .padding(6)
@@ -132,6 +159,15 @@ private struct ProviderEditorSheet: View {
                     .textFieldStyle(.roundedBorder)
                 SecureField(config.kind == .anthropic ? "API Key（必填）" : "API Key（本地模型可留空）", text: $apiKey)
                     .textFieldStyle(.roundedBorder)
+                VStack(alignment: .leading, spacing: 3) {
+                    Toggle("支持图片输入（视觉）", isOn: Binding(
+                        get: { config.effectiveSupportsVision },
+                        set: { config.supportsVision = $0 }
+                    ))
+                    Text("开启后，接管电脑时 AI 可查看屏幕截图（主模型直接看图）；纯文本模型请关闭。未手动设置时按模型名称自动判断。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
 
                 HStack(spacing: 8) {
                     Text("快速预设：")
@@ -154,7 +190,7 @@ private struct ProviderEditorSheet: View {
                     .foregroundStyle(.secondary)
             }
             .formStyle(.grouped)
-            .frame(width: 500, height: 350)
+            .frame(width: 520, height: 410)
 
             HStack {
                 Spacer()

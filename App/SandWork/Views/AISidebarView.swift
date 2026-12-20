@@ -138,7 +138,7 @@ private struct ChatPanel: View {
                         VStack(alignment: .leading, spacing: 6) {
                             Text("和 AI 一起处理这些文件")
                                 .font(.callout.weight(.medium))
-                            Text("在上方勾选“涉及文件”，然后输入或说出你的要求。AI 只会读取被勾选的文件；它的修改会自动应用到工作区副本并生成版本，随时可以回滚。")
+                            Text("直接输入或说出你的要求。AI 可以读取和编辑工作区的全部文件；上方“涉及文件”只是重点上下文提示。修改会直接应用到工作区副本，回复结束后自动生成版本，随时可以回滚。")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -205,7 +205,7 @@ private struct ScopePickerView: View {
                         .foregroundStyle(.secondary)
                     Text("涉及文件")
                         .font(.caption.weight(.semibold))
-                    Text("已选 \(scope.count) / \(files.count)")
+                    Text("重点 \(scope.count) / \(files.count)")
                         .font(.caption)
                         .foregroundStyle(scope.isEmpty ? .orange : .secondary)
                     Spacer()
@@ -250,7 +250,7 @@ private struct ScopePickerView: View {
                     .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
                 }
             } else if !scope.isEmpty {
-                Text(scope.count > 1 ? "已启用批量处理：一条指令可同时作用于这 \(scope.count) 个文件" : "AI 只会读取被勾选的文件")
+                Text(scope.isEmpty ? "未勾选重点文件：AI 仍可操作整个工作区" : "已勾选 \(scope.count) 个重点文件：AI 也可操作工作区其他文件")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
             }
@@ -419,13 +419,32 @@ private struct ComposerView: View {
                 .buttonStyle(.plain)
                 .help("手动开启后持续监听语音，说话即可随时打断 AI；关闭即释放麦克风")
 
-                Spacer()
+                Button {
+                    model.toggleComputerTakeover()
+                } label: {
+                    Label(takeoverButtonTitle,
+                          systemImage: model.isComputerTakeoverActive ? "stop.circle.fill" : "display")
+                        .font(.caption.weight(model.isComputerTakeoverActive ? .semibold : .regular))
+                        .foregroundStyle(model.isComputerTakeoverActive ? Color.red : (model.pendingComputerTakeover ? Color.orange : Color.secondary))
+                }
+                .buttonStyle(.plain)
+                .help("接管电脑：授权 AI 操作整个桌面，仅在本次接管会话内有效；点击“停止接管”、按 ⌃⌥⌘. 或退出 SandWork 后失效。切回预览或应用窗口模式不影响接管。")
 
-                Text("本地语音 · ⌥Space")
+                Spacer(minLength: 4)
+
+                Text(model.isComputerTakeoverActive ? "停止：⌃⌥⌘." : "本地语音 · ⌥Space")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .fixedSize()
             }
         }
+    }
+
+    private var takeoverButtonTitle: String {
+        if model.isComputerTakeoverActive { return "停止接管" }
+        if model.pendingComputerTakeover { return "等待授权…" }
+        return "接管电脑"
     }
 
     private var canSend: Bool {

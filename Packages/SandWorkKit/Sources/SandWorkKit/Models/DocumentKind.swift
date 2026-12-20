@@ -46,6 +46,11 @@ public enum DocumentKind: String, Codable, CaseIterable, Hashable, Sendable {
         self == .docx || self == .xlsx || self == .pptx
     }
 
+    /// Files that use 内容区模式 (预览 / 应用窗口 / 并排) in the middle pane.
+    public var supportsContentModes: Bool {
+        self == .docx || self == .xlsx || self == .pptx || self == .pdf
+    }
+
     public var iconName: String {
         switch self {
         case .markdown, .plainText: return "doc.text"

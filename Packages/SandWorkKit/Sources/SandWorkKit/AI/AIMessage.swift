@@ -19,19 +19,39 @@ public struct ToolCall: Codable, Hashable, Sendable {
     }
 }
 
+/// An image attached to a model-visible message (used by computer-use screenshots).
+/// Persisted conversation transcripts strip these; they are only sent during the live tool loop.
+public struct ToolImage: Codable, Hashable, Sendable {
+    public var mimeType: String
+    public var base64: String
+
+    public init(mimeType: String, base64: String) {
+        self.mimeType = mimeType
+        self.base64 = base64
+    }
+}
+
 public struct AIMessage: Codable, Hashable, Sendable {
     public var role: AIRole
     public var content: String
     public var toolCalls: [ToolCall]
     public var toolCallID: String?
     public var name: String?
+    /// Optional image attachments. Absent in older saved conversations.
+    public var images: [ToolImage]?
 
-    public init(role: AIRole, content: String, toolCalls: [ToolCall] = [], toolCallID: String? = nil, name: String? = nil) {
+    public init(role: AIRole,
+                content: String,
+                toolCalls: [ToolCall] = [],
+                toolCallID: String? = nil,
+                name: String? = nil,
+                images: [ToolImage]? = nil) {
         self.role = role
         self.content = content
         self.toolCalls = toolCalls
         self.toolCallID = toolCallID
         self.name = name
+        self.images = images
     }
 
     public static func system(_ content: String) -> AIMessage {
@@ -46,8 +66,8 @@ public struct AIMessage: Codable, Hashable, Sendable {
         AIMessage(role: .assistant, content: content, toolCalls: toolCalls)
     }
 
-    public static func tool(_ content: String, toolCallID: String, name: String) -> AIMessage {
-        AIMessage(role: .tool, content: content, toolCallID: toolCallID, name: name)
+    public static func tool(_ content: String, toolCallID: String, name: String, images: [ToolImage]? = nil) -> AIMessage {
+        AIMessage(role: .tool, content: content, toolCallID: toolCallID, name: name, images: images)
     }
 }
 

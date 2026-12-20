@@ -8,6 +8,10 @@ public protocol DocumentHandler: Sendable {
     func replaceText(_ edits: [TextReplacement], in url: URL) throws -> Int
     func writePlainText(_ text: String, to url: URL) throws
     func replaceCell(sheet: String?, cell: String, value: String, in url: URL) throws
+    /// Returns a JSON description of the document's editable structure.
+    func inspectStructured(from url: URL) throws -> String
+    /// Applies a JSON array of structured operations to the document working copy.
+    func applyStructured(operationsJSON: String, to url: URL) throws -> String
 }
 
 public extension DocumentHandler {
@@ -21,6 +25,14 @@ public extension DocumentHandler {
 
     func replaceCell(sheet: String?, cell: String, value: String, in url: URL) throws {
         throw SandWorkError.unsupportedOperation("\(name) 不支持单元格编辑")
+    }
+
+    func inspectStructured(from url: URL) throws -> String {
+        throw SandWorkError.unsupportedOperation("\(name) 不支持结构化查看")
+    }
+
+    func applyStructured(operationsJSON: String, to url: URL) throws -> String {
+        throw SandWorkError.unsupportedOperation("\(name) 不支持结构化编辑")
     }
 }
 

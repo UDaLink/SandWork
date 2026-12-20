@@ -73,6 +73,12 @@ struct SidebarView: View {
                     }
                 }
                 Divider()
+                Button {
+                    model.revealWorkspaceInFinder()
+                } label: {
+                    Label("在访达中显示工作区文件夹", systemImage: "folder")
+                }
+                Divider()
                 Button("新建工作区") { model.createWorkspace() }
                 Button("重命名工作区…") { model.beginRenameWorkspace() }
                 Button("删除当前工作区…") { model.showDeleteWorkspaceConfirm = true }
@@ -95,6 +101,14 @@ struct SidebarView: View {
             .menuIndicator(.hidden)
             .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
+            Button {
+                model.revealWorkspaceInFinder()
+            } label: {
+                Image(systemName: "folder")
+            }
+            .buttonStyle(.borderless)
+            .help("在访达中显示工作区文件夹")
+            .accessibilityLabel("在访达中显示工作区文件夹")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
@@ -109,19 +123,10 @@ struct SidebarView: View {
                 Image(systemName: file.kind.iconName)
                     .frame(width: 18)
                     .foregroundStyle(selected ? Color.accentColor : .secondary)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(file.displayName)
-                        .font(.callout.weight(selected ? .semibold : .regular))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    HStack(spacing: 5) {
-                        VersionBadge(text: file.currentVersion?.label ?? "v1")
-                        Text(file.isCreatedInWorkspace ? "工作区新建" : file.kind.displayName)
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
-                            .lineLimit(1)
-                    }
-                }
+                Text(file.displayName)
+                    .font(.callout.weight(selected ? .semibold : .regular))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
                 Spacer(minLength: 0)
             }
             .padding(.vertical, 4)
@@ -132,11 +137,14 @@ struct SidebarView: View {
         }
         .buttonStyle(.plain)
         .contextMenu {
-            Button("用系统默认应用打开") {
+            Button("用默认应用打开") {
+                let alreadySelected = model.selectedFileID == file.id
                 model.selectFile(file.id)
-                Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(150))
-                    model.openInDefaultApp()
+                if alreadySelected || model.settings.editorMode == .preview || model.settings.editorMode == .virtual || !file.kind.supportsContentModes {
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(150))
+                        model.openInDefaultApp()
+                    }
                 }
             }
             if file.kind.opensInDefaultApp || file.kind == .pdf {
@@ -204,6 +212,11 @@ struct SidebarView: View {
                     .truncationMode(.middle)
                     .textSelection(.enabled)
                     .help(file.originalPath ?? "")
+                if let version = file.currentVersion {
+                    Text("\(AppFormat.byteCount(version.byteSize)) · \(AppFormat.shortDate(version.createdAt))")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(12)

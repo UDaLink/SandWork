@@ -15,6 +15,7 @@ Command: `cd Packages/SandWorkKit && swift test`
 | `AIAgentTests` | 9 | Rule prompt injected on every round alongside tool loop; automatic `aiTurn` version per dirty file with source untouched; per-turn versions across long history with rules still injected; file scope blocks unscoped read/write; traversal, absolute path, symlink escape and traversal writes denied with no secret leakage in tool output or persisted transcript; delete and clear always require confirmation (deny keeps data, approve deletes working copy only, source intact); batch tool calls across two files produce separate versions and search results; new file creation and invalid new-file names; empty scope guidance; max-iteration stop notice. |
 | `ProviderTests` | 4 | OpenAI-compatible SSE text/tool-call accumulation, request URL/headers/body encoding (system, assistant tool_calls, tool role, tool specs), HTTP error surfaced with body; Anthropic SSE text + `input_json_delta` tool_use accumulation, system hoisting, role alternation/merging, `tool_result` encoding, `input_schema` tools, `error` event surfaced. Uses an injected `URLSession` with a `URLProtocol` stub — no network. |
 | `StoreTests` | 5 | `RuleStore` defaults, add, persist, edit/disable; `ConversationStore` create/save/list ordering/delete and workspace isolation; `SettingsStore` defaults, round-trip, active provider fallback, no secrets in settings file; in-memory secret store and `AIClientFactory` validation (invalid URL, empty model, Anthropic key required, local keyless allowed); `JSONCoding` missing/corrupt handling. |
+| `NewFeatureTests` (`ContextCompactionTests` 6 + `HashAndToolExposureTests` 5) | 11 | Tool-result folding never mutates the stored transcript; safe cutoff never separates tool calls from results; structured summary success/empty fallback; Conversation JSON backward compatibility; runner summarizes old turns while keeping the full UI transcript; runner folds old long tool results only in the model window; file tools return SHA-256 short hashes that change after edits; computer tools are exposed only while takeover is active and screenshots are refused without vision; rule-guard prompt includes hash/computer rules; vision inference/overrides and old settings JSON; OpenAI-compatible tool images encode as a follow-up user image part. |
 
 CI jobs:
 
@@ -58,7 +59,10 @@ Record the date, macOS version, Mac model, and commit SHA alongside the results.
 
 - [ ] **A1** Create a workspace (sidebar “新建工作区”), click “引用文件…”, reference an `.md`, a `.docx`, an `.xlsx`, a `.pptx` and a `.pdf`. All five appear in the sidebar; the working copies live under `~/Library/Application Support/SandWork/workspaces/<uuid>/files/`.
 - [ ] **A2** Before importing, note `shasum -a 256 <source>` of each source file. After import, import again (names dedupe to `… 2.ext`), edit, roll back and push only via 新增版本: confirm every source file’s hash is unchanged.
-- [ ] **A3** With a DOCX/XLSX/PPTX selected, click “在默认应用中打开”, edit and save in the default app. Within ~1 s SandWork reports “检测到 … 在外部应用中保存，已生成 vN”; the source file is still unchanged.
+- [ ] **A3** With a DOCX/XLSX/PPTX/PDF selected, in 预览 mode click “用默认应用打开”, edit and save in the default app. Within ~1 s SandWork reports “检测到 … 在外部应用中保存，已生成 vN”; the source file is still unchanged. The button label and behavior use the system default app, not WPS specifically.
+- [ ] **A3b** The 内容区模式 picker shows four icon-only buttons 预览 / 应用窗口 / 并排 / 虚拟界面 of the same size as the “用默认应用打开” icon; 预览 is the default and survives relaunch. 预览 shows a native Quick Look preview and refreshes after AI edits, external saves, and rollbacks.
+- [ ] **A3c** With Accessibility permission denied, choosing 应用窗口 or 并排 shows the “打开系统设置” banner; after enabling SandWork in 隐私与安全性 → 辅助功能 and returning, the layout retries automatically. 应用窗口 also requires Screen Recording permission for the live virtual window.
+- [ ] **A3d** 应用窗口 minimizes the real default-app window to the Dock and shows an interactive virtual window in the 应用窗口区 (real title bar, toolbar, traffic lights). Clicking, dragging, scrolling, typing (including Chinese IME), and right-click menus operate the real document; modal dialogs such as Save As temporarily restore the real window and return to the virtual window when dismissed. Yellow returns to 预览, green enters real full screen and returns on exit, red shows the closed placeholder with 重新打开. Clicking the app's Dock icon switches that file to 预览 automatically; switching mode/file parks the real window in the Dock and returning reuses it; quitting SandWork restores real windows to their original frame and unminimized state. 并排 tiles SandWork left and the default-app window right, and leaving 并排 restores both windows' previous frames and keeps SandWork's saved launch size.
 - [ ] **A4** Trigger an AI delete or empty-content write; the confirmation prompt appears and names the file. Choosing “拒绝” leaves the working copy intact; choosing “允许” removes/empties only the workspace copy.
 - [ ] **A5** After `替换原文件`, the source file has the new content and a sibling `<name>.backup-YYYYMMDD-HHMMSS.<ext>` contains the previous bytes.
 - [ ] **A6** After `新增版本`, the source directory contains `<name>_v2.<ext>` (then `_v3`), and the original is untouched.
@@ -108,10 +112,11 @@ Record the date, macOS version, Mac model, and commit SHA alongside the results.
 
 | Layer | Owner | Date | Result / evidence |
 | --- | --- | --- | --- |
-| Automated tests (`swift test`) |  |  | 41 tests, 0 failures (last run 2026-12-19) |
+| Automated tests (`swift test`) |  |  | 62 tests, 0 failures (last run 2026-12-19) |
 | App build (`xcodebuild`) |  |  | BUILD SUCCEEDED (last run 2026-12-19) |
 | Benchmark (`scripts/benchmark.sh`) |  |  | All 5 core thresholds passed (last run 2026-12-19) |
 | Manual checklist A–F |  |  | Pending (requires interactive desktop session with AI provider and microphone) |
+| Manual checklist G–H (virtual desktop + compaction) |  |  | Partially verified on 2026-12-19: modes/toolbar/panel UI, AX snapshot + click + Unicode typing via controller, and ScreenCaptureKit exclusion of SandWork windows were verified with a controlled TextEdit probe. Full real-provider AI takeover and Screen Recording permission flow still need approval in System Settings. |
 
 ## Known limitations in v0.1
 
@@ -121,3 +126,23 @@ Record the date, macOS version, Mac model, and commit SHA alongside the results.
 * Files created by the AI are not auto-added to the conversation’s 涉及文件 scope; tick them in the sidebar to continue working on them in later turns.
 * No App Sandbox; no automatic updates; DMG output uses a temporary signature unless the release maintainer applies Developer ID signing and notarization.
 * Real-provider streaming, voice permissions/on-device assets, and the UI flow must be verified on a machine with network, an API key or local model, and a microphone (Layer 3 checklist).
+
+## Latest acceptance additions (AI full-format editing)
+
+- **AI working-copy flow:** ask AI to modify the current document; the preview refreshes in place without jumping back to the top, a brief toast appears top-right, and a new `AI 修改` version is created automatically when the reply finishes. No version switch is required.
+- **Full-format editing:** ask AI to add/modify a DOCX table, insert an image or formula, create/update a chart or SmartArt, edit XLSX cells/rows/charts, add a PPTX slide/shape/animation; normal edits run without per-item confirmation. Deleting a file, clearing a whole document/sheet/slide, converting over an existing file, and running a macro still prompt.
+- **Conversions:** convert MD→DOCX, DOCX→MD, CSV↔XLSX, PDF→DOCX/MD/TXT; default output is a new workspace file and unmappable objects are reported.
+- **Settings:** “最大工具调用轮数” defaults to 999 (1–9999); a long multi-tool request no longer stops at the old limit of 8.
+- **Toolbar:** the three 内容区模式 icons and “用默认应用打开” have matching icon sizes; both sidebars can be hidden.
+
+### G. Virtual desktop and computer takeover
+
+- [ ] **G1** The 内容区模式 picker shows four modes with matching icon sizes. Choosing 虚拟界面 without Screen Recording permission shows the permission panel with 屏幕录制 / 辅助功能 badges, “打开屏幕录制设置” and “重新检查”; with permission granted it shows a live desktop mirror that does not include SandWork's own window.
+- [ ] **G2** Clicking “接管电脑” next to 免提模式 requests missing permissions once, switches to 虚拟界面, and after permission is granted activates the session automatically on return. The sidebar button changes to “停止接管” (or “等待授权…” while pending).
+- [ ] **G3** With a vision-capable provider and permissions granted, ask the AI to open TextEdit and type a sentence: the AI first reads the Accessibility tree, only falls back to a screenshot when the tree is insufficient or two actions leave the fingerprint unchanged, and the typed result appears in TextEdit. With the current non-vision provider, screenshots are refused with a clear hint to enable “支持图片输入（视觉）” or switch models and the AI still operates via the AX tree.
+- [ ] **G4** Switching to 预览 or 应用窗口 keeps takeover active; clicking “停止接管”, pressing ⌃⌥⌘., or quitting SandWork immediately stops generation and clears authorization. Next launch requires clicking “接管电脑” again.
+
+### H. Hash incremental reads and context compaction
+
+- [ ] **H1** Read a workspace file: tool output includes `sha256:<12 hex>`; after an edit the returned hash changes. Asking a follow-up question about an unchanged file does not require a full re-read to know its content hash.
+- [ ] **H2** In a long conversation with large tool results, old tool outputs collapse to short stubs in the model request, and above the summary threshold the UI shows a brief “context compacted” notice while the chat pane still retains every earlier message. `Conversation.contextSummary` / `contextCompactedCount` persist across relaunch and old conversation JSON without those fields still loads.

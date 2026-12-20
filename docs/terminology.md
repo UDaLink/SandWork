@@ -26,6 +26,15 @@ The same feature uses one name in menus, settings, documentation, and code. This
 | 免提模式 | Hands-free mode | Opt-in continuous listening with barge-in. |
 | 朗读回复 | Read replies aloud | Optional TTS playback. |
 | 批量处理 | Batch processing | One instruction applied across multiple files in scope. |
+| 内容区模式 | Content mode (`EditorMode`) | How the middle pane presents the workspace: 预览 / 应用窗口 / 并排 / 虚拟界面. Default: 预览. |
+| 预览 | Preview (`EditorMode.preview`) | Built-in read-only Quick Look preview of the working copy, with “用默认应用打开”. |
+| 应用窗口 | App window (`EditorMode.appWindow`, legacy raw value `dock`) | Minimizes the real default-app window to the Dock and presents an interactive live virtual copy (title bar, toolbar, traffic lights) inside the content pane. Input is forwarded to the real window; dialogs temporarily restore it. |
+| 应用窗口区 | App window area | The content-pane area that hosts the virtual app window in 应用窗口 mode. No longer called 停靠区. |
+| 并排 | Side by side (`EditorMode.sideBySide`) | Tiles the SandWork window and the default-app window left/right on the current screen. |
+| 虚拟界面 | Virtual desktop (`EditorMode.virtual`) | Live mirror of the real desktop inside the middle pane, with SandWork's own windows excluded. |
+| 接管电脑 | Computer takeover (`requestComputerTakeover`) | Session-only authorization for the AI to inspect and operate the real desktop. Stops on the button, ⌃⌥⌘., or app quit; switching content modes keeps it active. |
+| 用默认应用打开 | Open in default app (`openInDefaultApp`) | Opens the working copy in whatever app macOS uses for that file type — never hard-coded to WPS. |
+| 上下文压缩 | Context compaction (`ContextCompactor`) | Folds old tool results and summarizes older turns only in the model request window; the stored/displayed transcript stays complete. |
 
 ## Code naming rules
 

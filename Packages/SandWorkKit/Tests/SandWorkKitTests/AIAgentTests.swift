@@ -119,7 +119,7 @@ final class AIAgentTests: XCTestCase {
         // No push / source-returning tool is ever exposed to the model.
         for toolList in provider.toolLists {
             let names = toolList.map(\.name)
-            XCTAssertEqual(Set(names), ["list_files", "read_file", "search_files", "replace_text", "write_file", "set_cell", "delete_file"])
+            XCTAssertEqual(Set(names), ["list_files", "read_file", "search_files", "inspect_document", "edit_document", "convert_file", "rename_file", "edit_macro", "run_macro", "replace_text", "write_file", "set_cell", "delete_file"])
             XCTAssertFalse(names.contains { $0.lowercased().contains("push") })
         }
     }
@@ -168,11 +168,11 @@ final class AIAgentTests: XCTestCase {
 
     // MARK: - Scope & guard
 
-    func testScopedFileRestrictionBlocksUnscopedAccess() async throws {
+    func testAllWorkspaceFilesAreAccessibleWithoutScope() async throws {
         let env = try TempEnvironment()
         let sourceA = try env.makeSourceFile(name: "a.md", content: "alpha 内容")
         let sourceB = try env.makeSourceFile(name: "b.md", content: "b-secret 内容")
-        let workspace = try env.manager.createWorkspace(name: "范围限制")
+        let workspace = try env.manager.createWorkspace(name: "全工作区访问")
         let imported = try env.manager.importFiles([sourceA, sourceB], into: workspace.id)
         let fileA = imported[0]
         let fileB = imported[1]
@@ -182,21 +182,20 @@ final class AIAgentTests: XCTestCase {
         let provider = MockAIProvider(responses: [
             [.completed(content: "", toolCalls: [
                 toolCall("r1", "read_file", #"{"path":"b.md"}"#),
-                toolCall("w1", "write_file", #"{"path":"b.md","content":"被篡改"}"#)
+                toolCall("w1", "write_file", #"{"path":"b.md","content":"被修改"}"#)
             ])],
-            [.completed(content: "无法访问", toolCalls: [])]
+            [.completed(content: "已处理 b.md", toolCalls: [])]
         ])
         let (result, _) = try await runTurn(runner: AgentRunner(manager: env.manager), workspaceID: workspace.id, conversation: conversation, provider: provider)
 
         let toolMessages = result.conversation.messages.filter { $0.role == .tool }
         XCTAssertEqual(toolMessages.count, 2)
-        for message in toolMessages {
-            XCTAssertTrue(message.content.contains("不在本次对话的涉及文件范围内"), message.content)
-            XCTAssertFalse(message.content.contains("b-secret 内容"))
-        }
+        XCTAssertTrue(toolMessages[0].content.contains("b-secret 内容"), toolMessages[0].content)
+        XCTAssertTrue(toolMessages[1].content.contains("已写入 b.md"), toolMessages[1].content)
         XCTAssertEqual(try String(contentsOf: sourceB, encoding: .utf8), "b-secret 内容")
-        XCTAssertEqual(try readWorking(env.manager, workspaceID: workspace.id, fileID: fileB.id), "b-secret 内容")
-        XCTAssertEqual(try env.manager.workspace(id: workspace.id).file(id: fileB.id)!.versions.count, 1)
+        XCTAssertEqual(try readWorking(env.manager, workspaceID: workspace.id, fileID: fileB.id), "被修改")
+        XCTAssertEqual(try env.manager.workspace(id: workspace.id).file(id: fileB.id)!.versions.count, 2)
+        XCTAssertEqual(try readWorking(env.manager, workspaceID: workspace.id, fileID: fileA.id), "alpha 内容")
     }
 
     func testPathTraversalAndSymlinkEscapeAreDeniedWithoutLeaking() async throws {
@@ -335,18 +334,21 @@ final class AIAgentTests: XCTestCase {
         XCTAssertTrue(tools.contains { $0.content.contains("只能新建") })
     }
 
-    func testNoScopedFilesGuidesModelToList() async throws {
+    func testListFilesShowsWholeWorkspaceWhenNoScopeSelected() async throws {
         let env = try TempEnvironment()
-        let workspace = try env.manager.createWorkspace(name: "空范围")
+        let source = try env.makeSourceFile(name: "note.md", content: "hello")
+        let workspace = try env.manager.createWorkspace(name: "未选重点文件")
+        _ = try env.manager.importFiles([source], into: workspace.id)
         var conversation = Conversation(workspaceID: workspace.id)
         conversation.messages = [.user("看看有什么文件")]
         let provider = MockAIProvider(responses: [
             [.completed(content: "", toolCalls: [toolCall("l1", "list_files", "{}")])],
-            [.completed(content: "还没有选择文件", toolCalls: [])]
+            [.completed(content: "有 note.md", toolCalls: [])]
         ])
         let (result, _) = try await runTurn(runner: AgentRunner(manager: env.manager), workspaceID: workspace.id, conversation: conversation, provider: provider)
         let listResult = try XCTUnwrap(result.conversation.messages.first { $0.role == .tool && $0.name == "list_files" })
-        XCTAssertTrue(listResult.content.contains("尚未选择任何文件"))
+        XCTAssertTrue(listResult.content.contains("note.md"))
+        XCTAssertTrue(listResult.content.contains("全部文件都可读取和编辑"))
     }
 
     func testRunningOutOfIterationsStopsWithNotice() async throws {
@@ -359,9 +361,144 @@ final class AIAgentTests: XCTestCase {
         let provider = MockAIProvider(handler: { _, _ in
             [.completed(content: "", toolCalls: [ToolCall(id: "x", name: "search_files", argumentsJSON: #"{"query":"a"}"#)])]
         })
+        XCTAssertEqual(AgentRunner(manager: env.manager).maxIterations, 999)
         let (result, _) = try await runTurn(runner: AgentRunner(manager: env.manager, maxIterations: 2), workspaceID: workspace.id, conversation: conversation, provider: provider)
         XCTAssertTrue(result.finalText.contains("最大工具调用轮数"))
         XCTAssertEqual(provider.requests.count, 2)
         XCTAssertNil(result.errorMessage)
+    }
+
+    // MARK: - Full-format workspace editing
+
+    private func makeWorkspaceDOCX(_ env: TempEnvironment) throws -> (URL, Workspace) {
+        let md = try env.makeSourceFile(name: "report.md", content: "# 报告\n正文内容\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n")
+        let docx = env.sourceDir.appendingPathComponent("report.docx")
+        _ = try DocumentService().convert(source: md, kind: .markdown, toExtension: "docx", outputURL: docx)
+        let workspace = try env.manager.createWorkspace(name: "文档编辑")
+        return (docx, workspace)
+    }
+
+    func testEditDocumentOnDOCXAddsTableWithoutConfirmationAndSnapshots() async throws {
+        let env = try TempEnvironment()
+        let (docx, workspace) = try makeWorkspaceDOCX(env)
+        let originalData = try Data(contentsOf: docx)
+        let imported = try env.manager.importFiles([docx], into: workspace.id)
+        let file = imported[0]
+        var conversation = Conversation(workspaceID: workspace.id) // no focused files selected
+        conversation.messages = [.user("在报告末尾加一个表格并填内容")]
+
+        let editJSON = #"{"path":"report.docx","operations":[{"op":"docx_create_table","rows":[["项目","金额"],["A","100"]],"after_paragraph":2},{"op":"docx_set_cell","table":2,"row":2,"column":2,"text":"200"},{"op":"docx_insert_row","table":2,"after_row":2,"values":["B","300"]}]}"#
+        let provider = MockAIProvider(responses: [
+            [.completed(content: "", toolCalls: [
+                toolCall("i1", "inspect_document", #"{"path":"report.docx"}"#),
+                toolCall("e1", "edit_document", editJSON)
+            ])],
+            [.completed(content: "已在报告中新增表格。", toolCalls: [])]
+        ])
+        let recorder = ConfirmationRecorder(approve: false)
+        let (result, _) = try await runTurn(runner: AgentRunner(manager: env.manager), workspaceID: workspace.id, conversation: conversation, provider: provider, confirm: recorder.handler)
+
+        XCTAssertTrue(recorder.requests.isEmpty, "普通 DOCX 编辑不应逐项确认")
+        let inspectMsg = try XCTUnwrap(result.conversation.messages.first { $0.role == .tool && $0.name == "inspect_document" })
+        XCTAssertTrue(inspectMsg.content.contains("\"format\":\"docx\""), inspectMsg.content)
+        let editMsg = try XCTUnwrap(result.conversation.messages.first { $0.role == .tool && $0.name == "edit_document" })
+        XCTAssertTrue(editMsg.content.contains("已创建"), editMsg.content)
+        XCTAssertTrue(editMsg.content.contains("已设置表格"), editMsg.content)
+        XCTAssertEqual(result.changedFileIDs, [file.id])
+        XCTAssertEqual(result.newVersions.count, 1)
+        let working = env.manager.workingCopyURL(workspaceID: workspace.id, file: file)
+        let workspaceJSON = try DocumentService().inspectStructured(from: working, kind: .docx)
+        XCTAssertTrue(workspaceJSON.contains("\"table_count\":2"), workspaceJSON)
+        XCTAssertTrue(workspaceJSON.contains("200"), workspaceJSON)
+        XCTAssertTrue(workspaceJSON.contains("300"), workspaceJSON)
+        XCTAssertEqual(try Data(contentsOf: docx), originalData, "引用源文件必须保持只读")
+    }
+
+    func testClearDocumentConvertOverwriteAndRunMacroRequireConfirmation() async throws {
+        let env = try TempEnvironment()
+        let (docx, workspace) = try makeWorkspaceDOCX(env)
+        let mdSource = try env.makeSourceFile(name: "existing.md", content: "原始 Markdown 内容")
+        let imported = try env.manager.importFiles([docx, mdSource], into: workspace.id)
+        let docxFile = imported[0]
+        let mdFile = imported[1]
+        var conversation = Conversation(workspaceID: workspace.id)
+        conversation.messages = [.user("清空文档、覆盖转换并运行宏")]
+
+        let macroJSON = #"{"path":"report.docx","action":"set","name":"DoWork","code":"Sub DoWork()\nActiveDocument.Content.InsertAfter \"x\"\nEnd Sub"}"#
+        let runJSON = #"{"path":"report.docx","name":"DoWork"}"#
+        let clearJSON = #"{"path":"report.docx","operations":[{"op":"docx_clear_document"}]}"#
+        let convertJSON = #"{"path":"report.docx","target_format":"md","output_path":"existing.md","overwrite":true}"#
+
+        let provider = MockAIProvider(responses: [
+            [.completed(content: "", toolCalls: [
+                toolCall("m1", "edit_macro", macroJSON),
+                toolCall("c1", "edit_document", clearJSON),
+                toolCall("v1", "convert_file", convertJSON),
+                toolCall("r1", "run_macro", runJSON)
+            ])],
+            [.completed(content: "操作被拒绝。", toolCalls: [])]
+        ])
+        let deny = ConfirmationRecorder(approve: false)
+        let (result, _) = try await runTurn(runner: AgentRunner(manager: env.manager), workspaceID: workspace.id, conversation: conversation, provider: provider, confirm: deny.handler)
+
+        XCTAssertEqual(deny.requests.map(\.action), ["清空整个文档", "清空已有文件（格式转换覆盖）", "运行宏"])
+        XCTAssertEqual(deny.requests.map(\.toolName), ["edit_document", "edit_document", "run_macro"])
+        let macroRequest = deny.requests[2]
+        XCTAssertTrue(macroRequest.detail.contains("report.docx"), macroRequest.detail)
+        XCTAssertTrue(macroRequest.detail.contains("DoWork"), macroRequest.detail)
+        XCTAssertTrue(macroRequest.detail.contains("不是强沙箱"), macroRequest.detail)
+        let deniedMessages = result.conversation.messages.filter { $0.role == .tool && $0.content.contains("用户拒绝") }
+        XCTAssertEqual(deniedMessages.count, 3)
+        XCTAssertFalse(deniedMessages.contains { $0.name == "edit_macro" && $0.content.contains("用户拒绝") })
+        // Denied operations left the documents intact.
+        let working = env.manager.workingCopyURL(workspaceID: workspace.id, file: docxFile)
+        let json = try DocumentService().inspectStructured(from: working, kind: .docx)
+        XCTAssertTrue(json.contains("\"table_count\":1"))
+        let mdWorking = env.manager.workingCopyURL(workspaceID: workspace.id, file: mdFile)
+        XCTAssertEqual(try String(contentsOf: mdWorking, encoding: .utf8), "原始 Markdown 内容")
+
+        // Approved clear: local guard allows after confirmation.
+        let approve = ConfirmationRecorder(approve: true)
+        var clearConversation = Conversation(workspaceID: workspace.id)
+        clearConversation.messages = [.user("确认清空")]
+        let clearProvider = MockAIProvider(responses: [
+            [.completed(content: "", toolCalls: [toolCall("c2", "edit_document", clearJSON)])],
+            [.completed(content: "已清空。", toolCalls: [])]
+        ])
+        _ = try await runTurn(runner: AgentRunner(manager: env.manager), workspaceID: workspace.id, conversation: clearConversation, provider: clearProvider, confirm: approve.handler)
+        XCTAssertEqual(approve.requests.map(\.action), ["清空整个文档"])
+        let cleared = try DocumentService().inspectStructured(from: working, kind: .docx)
+        XCTAssertTrue(cleared.contains("\"table_count\":0"), cleared)
+    }
+
+    func testConvertNewFileAndRenameNeedNoConfirmation() async throws {
+        let env = try TempEnvironment()
+        let (docx, workspace) = try makeWorkspaceDOCX(env)
+        let _ = try env.manager.importFiles([docx], into: workspace.id)
+        var conversation = Conversation(workspaceID: workspace.id)
+        conversation.messages = [.user("导出一份 Markdown 并改名")]
+
+        let provider = MockAIProvider(responses: [
+            [.completed(content: "", toolCalls: [
+                toolCall("v1", "convert_file", #"{"path":"report.docx","target_format":"md"}"#),
+                toolCall("n1", "rename_file", #"{"path":"report.md","new_name":"notes.md"}"#)
+            ])],
+            [.completed(content: "已生成 notes.md。", toolCalls: [])]
+        ])
+        let recorder = ConfirmationRecorder(approve: true)
+        let (result, _) = try await runTurn(runner: AgentRunner(manager: env.manager), workspaceID: workspace.id, conversation: conversation, provider: provider, confirm: recorder.handler)
+
+        XCTAssertTrue(recorder.requests.isEmpty)
+        let workspaceAfter = try env.manager.workspace(id: workspace.id)
+        XCTAssertNotNil(workspaceAfter.file(named: "notes.md"))
+        XCTAssertNil(workspaceAfter.file(named: "report.md"))
+        let notes = try XCTUnwrap(workspaceAfter.file(named: "notes.md"))
+        XCTAssertTrue(notes.isCreatedInWorkspace)
+        let content = try readWorking(env.manager, workspaceID: workspace.id, fileID: notes.id)
+        XCTAssertTrue(content.contains("报告") || content.contains("正文内容"), content)
+        let convertMessage = try XCTUnwrap(result.conversation.messages.first { $0.role == .tool && $0.name == "convert_file" })
+        XCTAssertTrue(convertMessage.content.contains("report.md"), convertMessage.content)
+        let renameMessage = try XCTUnwrap(result.conversation.messages.first { $0.role == .tool && $0.name == "rename_file" })
+        XCTAssertTrue(renameMessage.content.contains("notes.md"), renameMessage.content)
     }
 }

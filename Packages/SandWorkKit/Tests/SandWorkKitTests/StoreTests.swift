@@ -60,6 +60,8 @@ final class StoreTests: XCTestCase {
         XCTAssertFalse(settings.voice.readRepliesAloud)
         XCTAssertFalse(settings.voice.handsFreeEnabled)
         XCTAssertEqual(settings.voice.localeIdentifier, "zh-CN")
+        XCTAssertEqual(settings.editorMode, .preview)
+        XCTAssertEqual(settings.maxToolIterations, 999)
 
         let custom = AIProviderConfig(name: "本地", kind: .openAICompatible, baseURL: "http://localhost:11434/v1", model: "qwen3:8b")
         settings.providers.append(custom)
@@ -67,6 +69,8 @@ final class StoreTests: XCTestCase {
         settings.voice.readRepliesAloud = true
         settings.voice.handsFreeEnabled = true
         settings.voice.localeIdentifier = "en-US"
+        settings.editorMode = .sideBySide
+        settings.maxToolIterations = 30
         try store.save(settings)
 
         let loaded = try SettingsStore(paths: env.paths).load()
@@ -74,6 +78,14 @@ final class StoreTests: XCTestCase {
         XCTAssertEqual(loaded.voice.localeIdentifier, "en-US")
         XCTAssertTrue(loaded.voice.readRepliesAloud)
         XCTAssertTrue(loaded.voice.handsFreeEnabled)
+        XCTAssertEqual(loaded.editorMode, .sideBySide)
+        XCTAssertEqual(loaded.maxToolIterations, 30)
+
+        // Settings written before editorMode existed still decode with 预览 as the default.
+        let legacyJSON = #"{"providers":[],"voice":{"readRepliesAloud":false,"localeIdentifier":"zh-CN","handsFreeEnabled":false}}"#
+        let legacy = try JSONCoding.makeDecoder().decode(AppSettings.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(legacy.editorMode, .preview)
+        XCTAssertEqual(legacy.maxToolIterations, 999)
 
         // Unknown active ID falls back to the first provider.
         var broken = loaded

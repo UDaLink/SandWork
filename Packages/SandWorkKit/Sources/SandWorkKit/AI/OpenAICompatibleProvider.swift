@@ -108,7 +108,7 @@ public struct OpenAICompatibleProvider: AIProvider {
         var body: [String: Any] = [
             "model": model,
             "stream": true,
-            "messages": messages.map(OpenAICompatibleProvider.encodeMessage)
+            "messages": OpenAICompatibleProvider.encodeMessages(messages)
         ]
         if !tools.isEmpty {
             body["tools"] = tools.map { tool -> [String: Any] in
@@ -138,10 +138,47 @@ public struct OpenAICompatibleProvider: AIProvider {
         return request
     }
 
+    static func encodeMessages(_ messages: [AIMessage]) -> [[String: Any]] {
+        var encoded: [[String: Any]] = []
+        for message in messages {
+            encoded.append(encodeMessage(message))
+            // OpenAI-compatible chat APIs only allow text content on `role: tool`.
+            // Attach tool screenshots as a follow-up user message with image parts.
+            if message.role == .tool, let images = message.images, !images.isEmpty {
+                var parts: [[String: Any]] = [
+                    ["type": "text", "text": "上面工具结果的附带截图（当前桌面画面）："]
+                ]
+                for image in images {
+                    parts.append([
+                        "type": "image_url",
+                        "image_url": ["url": "data:\(image.mimeType);base64,\(image.base64)"]
+                    ])
+                }
+                encoded.append(["role": "user", "content": parts])
+            }
+        }
+        return encoded
+    }
+
     static func encodeMessage(_ message: AIMessage) -> [String: Any] {
         switch message.role {
-        case .system, .user:
-            return ["role": message.role.rawValue, "content": message.content]
+        case .system:
+            return ["role": "system", "content": message.content]
+        case .user:
+            if let images = message.images, !images.isEmpty {
+                var parts: [[String: Any]] = []
+                if !message.content.isEmpty {
+                    parts.append(["type": "text", "text": message.content])
+                }
+                for image in images {
+                    parts.append([
+                        "type": "image_url",
+                        "image_url": ["url": "data:\(image.mimeType);base64,\(image.base64)"]
+                    ])
+                }
+                return ["role": "user", "content": parts]
+            }
+            return ["role": "user", "content": message.content]
         case .assistant:
             var dict: [String: Any] = ["role": "assistant", "content": message.content]
             if !message.toolCalls.isEmpty {

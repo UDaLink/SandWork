@@ -10,9 +10,14 @@ public struct Conversation: Codable, Identifiable, Hashable, Sendable {
     public var fileIDs: [UUID]
     /// Per-conversation rules.
     public var sessionRules: [Rule]
-    /// Full model-visible history, excluding the rule-guard system message
+    /// Full UI-visible history, excluding the rule-guard system message
     /// (which is rebuilt fresh on every request).
     public var messages: [AIMessage]
+    /// Structured summary of earlier messages compacted out of the model context.
+    /// The full transcript above is always preserved for the interface and history.
+    public var contextSummary: String?
+    /// Number of leading `messages` entries already represented by `contextSummary`.
+    public var contextCompactedCount: Int?
 
     public init(id: UUID = UUID(),
                 workspaceID: UUID,
@@ -21,7 +26,9 @@ public struct Conversation: Codable, Identifiable, Hashable, Sendable {
                 updatedAt: Date = Date(),
                 fileIDs: [UUID] = [],
                 sessionRules: [Rule] = [],
-                messages: [AIMessage] = []) {
+                messages: [AIMessage] = [],
+                contextSummary: String? = nil,
+                contextCompactedCount: Int? = nil) {
         self.id = id
         self.workspaceID = workspaceID
         self.title = title
@@ -30,5 +37,7 @@ public struct Conversation: Codable, Identifiable, Hashable, Sendable {
         self.fileIDs = fileIDs
         self.sessionRules = sessionRules
         self.messages = messages
+        self.contextSummary = contextSummary
+        self.contextCompactedCount = contextCompactedCount
     }
 }

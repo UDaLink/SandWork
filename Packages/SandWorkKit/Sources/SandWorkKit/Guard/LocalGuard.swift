@@ -4,8 +4,10 @@ public enum GuardOperation: Sendable, Equatable {
     case read(path: String)
     case write(path: String, contentLength: Int)
     case clear(path: String)
+    case clearScope(path: String, scope: String)
     case create(path: String)
     case delete(path: String)
+    case runMacro(path: String, macro: String, app: String)
     case push(mode: PushMode)
 }
 
@@ -62,6 +64,28 @@ public struct LocalGuard: Sendable {
             return .requireConfirmation(ConfirmationRequest(action: "清空文件内容",
                                                             detail: "AI 请求清空 \(path)",
                                                             toolName: "write_file"))
+
+        case .clearScope(let path, let scope):
+            do {
+                _ = try WorkspacePathGuard.resolve(path, inside: filesRoot)
+            } catch {
+                return .deny("禁止操作工作区以外的文件：\(path)")
+            }
+            if confirmed { return .allow }
+            return .requireConfirmation(ConfirmationRequest(action: "清空\(scope)",
+                                                            detail: "AI 请求清空 \(path) 的\(scope)，此操作不可撤销（可通过版本回滚）",
+                                                            toolName: "edit_document"))
+
+        case .runMacro(let path, let macro, let app):
+            do {
+                _ = try WorkspacePathGuard.resolve(path, inside: filesRoot)
+            } catch {
+                return .deny("禁止操作工作区以外的文件：\(path)")
+            }
+            if confirmed { return .allow }
+            return .requireConfirmation(ConfirmationRequest(action: "运行宏",
+                                                            detail: "将在 \(app) 中运行 \(path) 的宏 \(macro)。宏代码由 AI 提供，执行时会复制工作副本到临时目录；宏在外部应用权限下运行，不是强沙箱。",
+                                                            toolName: "run_macro"))
 
         case .delete(let path):
             do {

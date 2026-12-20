@@ -9,6 +9,15 @@ enum AISidebarTab: String, CaseIterable {
     case rules = "规则守卫"
 }
 
+enum DefaultAppLayoutStatus: Equatable {
+    case idle
+    case opening
+    case needsAccessibility
+    case needsScreenRecording
+    case arranged(appName: String)
+    case failed(String)
+}
+
 @MainActor
 final class AppModel: ObservableObject {
     let paths: AppPaths
@@ -17,9 +26,9 @@ final class AppModel: ObservableObject {
     let settingsStore: SettingsStore
     let conversationStore: ConversationStore
     let secretStore: SecretStore
-    let agentRunner: AgentRunner
     let speechReader: SpeechReader
     let voice: VoiceInputService
+    let computerController: ComputerUseController
 
     // MARK: - Workspaces & files
 
@@ -30,16 +39,19 @@ final class AppModel: ObservableObject {
     @Published var editorText: String = ""
     @Published var editorLoadedFileID: UUID?
     @Published var isEditorDirty: Bool = false
-    @Published var previewText: String = ""
-    @Published var isPreviewTruncated: Bool = false
-    @Published var isLoadingPreview: Bool = false
+    @Published var previewRefreshToken = UUID()
+    @Published var defaultAppStatus: DefaultAppLayoutStatus = .idle
+    @Published var virtualAppWindowImage: CGImage?
+    @Published var virtualAppWindowSize: CGSize = .zero
+    @Published var virtualAppWindowPhase: VirtualAppWindowPhase = .none
     @Published var isImporting: Bool = false
     @Published var showRenameWorkspace = false
     @Published var renameWorkspaceText = ""
     @Published var showDeleteWorkspaceConfirm = false
 
-    // MARK: - AI sidebar
+    // MARK: - Sidebars
 
+    @Published var showFileSidebar = true
     @Published var showAISidebar = true
     @Published var sidebarTab: AISidebarTab = .chat
     @Published var conversations: [Conversation] = []
@@ -50,6 +62,13 @@ final class AppModel: ObservableObject {
     @Published var activeToolNote: String?
     @Published var pendingConfirmation: ConfirmationRequest?
     @Published var handsFreeActive: Bool = false
+
+    // MARK: - Computer takeover / virtual interface
+
+    @Published var isComputerTakeoverActive: Bool = false
+    @Published var pendingComputerTakeover: Bool = false
+    @Published var computerActionLog: [String] = []
+    @Published var computerPermissionRevision: Int = 0
 
     // MARK: - Rules & settings
 
@@ -73,6 +92,20 @@ final class AppModel: ObservableObject {
     private var generationTask: Task<Void, Never>?
     private var confirmationContinuation: CheckedContinuation<Bool, Never>?
     private var observedStamps: [String: String] = [:]
+    private let defaultAppController = DefaultAppWindowController()
+    private var defaultAppArrangementTask: Task<Void, Never>?
+    private var dockAnchorScreenRect: NSRect?
+    private var lastArrangedLayoutKey: String?
+    private var hasPromptedAccessibility = false
+    private var hasPromptedScreenRecording = false
+    private weak var virtualManagedWindow: NSWindow?
+    private var savedWindowLevel: NSWindow.Level?
+    private var virtualWindowElevated = false
+    private static let computerLogFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter
+    }()
 
     init() {
         let paths = AppPaths()
@@ -86,9 +119,9 @@ final class AppModel: ObservableObject {
         }
         self.conversationStore = ConversationStore(paths: paths)
         self.secretStore = KeychainSecretStore()
-        self.agentRunner = AgentRunner(manager: self.workspaceManager)
         self.speechReader = SpeechReader()
         self.voice = VoiceInputService()
+        self.computerController = ComputerUseController()
 
         self.settings = (try? settingsStore.load()) ?? AppSettings()
         self.globalRules = (try? ruleStore.load()) ?? []
@@ -110,8 +143,78 @@ final class AppModel: ObservableObject {
         voice.onFinal = { [weak self] text in
             self?.handleVoiceFinal(text)
         }
-        HotKeyManager.shared.register { [weak self] in
+        HotKeyManager.shared.register(callback: { [weak self] in
             self?.toggleVoiceInput()
+        }, stopTakeover: { [weak self] in
+            self?.stopComputerTakeover(reason: "已通过快捷键 ⌃⌥⌘. 停止接管电脑。")
+        })
+        computerController.onAction = { [weak self] text in
+            Task { @MainActor [weak self] in
+                self?.appendComputerLog(text)
+            }
+        }
+        computerController.beforeSyntheticInput = { [weak self] _ in
+            let apply: @MainActor () -> Void = { [weak self] in
+                self?.setSyntheticInputPassThrough(true)
+            }
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { apply() }
+            } else {
+                DispatchQueue.main.sync {
+                    MainActor.assumeIsolated { apply() }
+                }
+            }
+        }
+        computerController.afterSyntheticInput = { [weak self] in
+            let apply: @MainActor () -> Void = { [weak self] in
+                self?.setSyntheticInputPassThrough(false)
+            }
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { apply() }
+            } else {
+                DispatchQueue.main.sync {
+                    MainActor.assumeIsolated { apply() }
+                }
+            }
+        }
+        defaultAppController.onWindowLost = { [weak self] in
+            guard let self else { return }
+            self.defaultAppStatus = .idle
+            self.lastArrangedLayoutKey = nil
+        }
+        defaultAppController.onVirtualFrame = { [weak self] image in
+            self?.virtualAppWindowImage = image
+        }
+        defaultAppController.onVirtualPhaseChange = { [weak self] phase in
+            guard let self else { return }
+            self.virtualAppWindowPhase = phase
+            if phase != .live {
+                self.virtualAppWindowImage = nil
+            }
+        }
+        defaultAppController.onVirtualWindowSizeChange = { [weak self] size in
+            self?.virtualAppWindowSize = size
+        }
+        defaultAppController.onUserRestoredToDesktop = { [weak self] fileURL in
+            self?.handleUserRestoredVirtualWindow(fileURL: fileURL)
+        }
+        defaultAppController.onRequestPreviewMode = { [weak self] in
+            self?.setEditorMode(.preview)
+        }
+        NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification,
+                                               object: nil,
+                                               queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                await self?.handleAppBecameActive()
+            }
+        }
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification,
+                                               object: nil,
+                                               queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.stopComputerTakeover(silent: true)
+                self?.defaultAppController.shutdownRestoringAllWindows()
+            }
         }
     }
 
@@ -177,6 +280,17 @@ final class AppModel: ObservableObject {
             workspaces = try workspaceManager.listWorkspaces()
             selectedFileID = nil
             selectWorkspace(workspace.id)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func revealWorkspaceInFinder() {
+        guard let id = selectedWorkspaceID else { return }
+        let dir = paths.workspaceDirectory(id)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            NSWorkspace.shared.open(dir)
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -291,17 +405,21 @@ final class AppModel: ObservableObject {
     func loadSelectedFile() {
         guard let ws = currentWorkspace, let fid = selectedFileID, let file = ws.file(id: fid) else {
             editorText = ""
-            previewText = ""
-            isLoadingPreview = false
+            editorLoadedFileID = nil
+            isEditorDirty = false
+            defaultAppController.suspendCurrentPresentation()
+            defaultAppStatus = .idle
+            lastArrangedLayoutKey = nil
+            virtualAppWindowImage = nil
+            virtualAppWindowSize = .zero
+            virtualAppWindowPhase = .none
             return
         }
         editorLoadedFileID = fid
         isEditorDirty = false
         editorText = ""
         lastSavedEditorText = ""
-        previewText = ""
-        isPreviewTruncated = false
-        isLoadingPreview = !file.kind.isBuiltInEditable && file.kind != .other
+        previewRefreshToken = UUID()
 
         let manager = workspaceManager
         let wsID = ws.id
@@ -309,8 +427,8 @@ final class AppModel: ObservableObject {
             let url = manager.workingCopyURL(workspaceID: wsID, file: file)
             observedStamps[stampKey(wsID, fid)] = FileOperations.modificationStamp(of: url)
         }
-        Task.detached { [weak self] in
-            if file.kind.isBuiltInEditable {
+        if file.kind.isBuiltInEditable {
+            Task.detached { [weak self] in
                 let text = (try? manager.readWorkingText(workspaceID: wsID, fileID: fid)) ?? ""
                 await MainActor.run {
                     guard let self, self.selectedFileID == fid, self.selectedWorkspaceID == wsID else { return }
@@ -318,35 +436,13 @@ final class AppModel: ObservableObject {
                     self.lastSavedEditorText = text
                     self.isEditorDirty = false
                 }
-            } else if file.kind != .other {
-                let text = (try? manager.readWorkingText(workspaceID: wsID, fileID: fid)) ?? ""
-                await MainActor.run {
-                    guard let self, self.selectedFileID == fid, self.selectedWorkspaceID == wsID else { return }
-                    let limit = 200_000
-                    self.previewText = text.count > limit ? String(text.prefix(limit)) : text
-                    self.isPreviewTruncated = text.count > limit
-                    self.isLoadingPreview = false
-                }
             }
         }
+        scheduleEditorModeForSelectedFile(file: file, workspace: ws)
     }
 
     func refreshSelectedPreview() {
-        guard let file = selectedFile, !file.kind.isBuiltInEditable, file.kind != .other else { return }
-        let manager = workspaceManager
-        guard let wsID = selectedWorkspaceID else { return }
-        let fid = file.id
-        isLoadingPreview = true
-        Task.detached { [weak self] in
-            let text = (try? manager.readWorkingText(workspaceID: wsID, fileID: fid)) ?? ""
-            await MainActor.run {
-                guard let self, self.selectedFileID == fid, self.selectedWorkspaceID == wsID else { return }
-                let limit = 200_000
-                self.previewText = text.count > limit ? String(text.prefix(limit)) : text
-                self.isPreviewTruncated = text.count > limit
-                self.isLoadingPreview = false
-            }
-        }
+        previewRefreshToken = UUID()
     }
 
     // MARK: - Editing & snapshots
@@ -457,7 +553,424 @@ final class AppModel: ObservableObject {
             return
         }
         observedStamps[stampKey(ws.id, file.id)] = FileOperations.modificationStamp(of: url)
-        NSWorkspace.shared.open(url)
+        if (settings.editorMode == .appWindow || settings.editorMode == .sideBySide), file.kind.supportsContentModes {
+            Task { await arrangeCurrentFileInDefaultApp(forceOpen: true) }
+        } else {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    // MARK: - 内容区模式
+
+    func setEditorMode(_ mode: EditorMode) {
+        let previous = settings.editorMode
+        guard previous != mode else {
+            if mode == .virtual { elevateVirtualWindowIfNeeded() }
+            return
+        }
+        settings.editorMode = mode
+        try? settingsStore.save(settings)
+        defaultAppArrangementTask?.cancel()
+        defaultAppArrangementTask = nil
+        switch previous {
+        case .appWindow:
+            if mode == .sideBySide {
+                defaultAppController.restoreActiveVirtualWindow()
+            } else {
+                defaultAppController.parkActiveVirtualWindow()
+            }
+        case .sideBySide:
+            defaultAppController.detach(restoreSplit: true)
+        default:
+            break
+        }
+        defaultAppStatus = .idle
+        lastArrangedLayoutKey = nil
+        dockAnchorScreenRect = nil
+        virtualAppWindowImage = nil
+        virtualAppWindowSize = .zero
+        virtualAppWindowPhase = .none
+        if mode == .virtual {
+            elevateVirtualWindowIfNeeded()
+        } else {
+            restoreVirtualWindowPresentation()
+        }
+        guard mode == .appWindow || mode == .sideBySide,
+              let file = selectedFile,
+              file.kind.supportsContentModes else { return }
+        Task { await arrangeCurrentFileInDefaultApp(forceOpen: true) }
+    }
+
+    // MARK: - 接管电脑 / 虚拟界面
+
+    var computerPermissionsGranted: Bool {
+        DefaultAppWindowController.isAccessibilityTrusted(prompt: false) && ScreenCaptureService.isAuthorized
+    }
+
+    func toggleComputerTakeover() {
+        if isComputerTakeoverActive {
+            stopComputerTakeover()
+        } else {
+            requestComputerTakeover()
+        }
+    }
+
+    func requestComputerTakeover() {
+        guard !isComputerTakeoverActive else { return }
+        var missing: [String] = []
+        if !DefaultAppWindowController.isAccessibilityTrusted(prompt: false) {
+            _ = DefaultAppWindowController.isAccessibilityTrusted(prompt: true)
+            missing.append("辅助功能")
+        }
+        if !ScreenCaptureService.isAuthorized {
+            _ = ScreenCaptureService.requestAuthorization()
+            missing.append("屏幕录制")
+        }
+        if settings.editorMode != .virtual {
+            setEditorMode(.virtual)
+        }
+        if !missing.isEmpty {
+            pendingComputerTakeover = true
+            computerPermissionRevision += 1
+            infoMessage = "接管电脑需要授权：\(missing.joined(separator: "、"))。请在系统设置中打开 SandWork 开关，完成后回到 SandWork 会自动开始接管。"
+            return
+        }
+        activateComputerTakeover()
+    }
+
+    private func activateComputerTakeover() {
+        pendingComputerTakeover = false
+        syncComputerVisionSetting()
+        computerController.setActive(true)
+        isComputerTakeoverActive = true
+        computerActionLog.removeAll()
+        appendComputerLog("已接管电脑，等待你在对话框发送指令。")
+        if settings.editorMode != .virtual {
+            setEditorMode(.virtual)
+        } else {
+            elevateVirtualWindowIfNeeded()
+        }
+        computerPermissionRevision += 1
+        if activeProviderConfig?.effectiveSupportsVision == true {
+            infoMessage = "已接管电脑：AI 可操作整个桌面。点击“停止接管”或按 ⌃⌥⌘. 立即停止。"
+        } else {
+            infoMessage = "已接管电脑：当前模型未开启图片输入，AI 将只依赖控件树操作。点击“停止接管”或按 ⌃⌥⌘. 立即停止。"
+        }
+    }
+
+    func stopComputerTakeover(reason: String? = nil, silent: Bool = false) {
+        let wasActive = isComputerTakeoverActive || pendingComputerTakeover || computerController.isActive
+        pendingComputerTakeover = false
+        computerController.setActive(false)
+        isComputerTakeoverActive = false
+        restoreVirtualWindowPresentation()
+        if wasActive {
+            if !silent {
+                appendComputerLog("已停止接管电脑。")
+            }
+            if isRunning {
+                stopGeneration()
+            }
+            if !silent {
+                infoMessage = reason ?? "已停止接管电脑。"
+            }
+        }
+        computerPermissionRevision += 1
+    }
+
+    private func syncComputerVisionSetting() {
+        computerController.setVisionEnabled(activeProviderConfig?.effectiveSupportsVision ?? false)
+    }
+
+    private func appendComputerLog(_ text: String) {
+        let stamp = Self.computerLogFormatter.string(from: Date())
+        computerActionLog.append("\(stamp) \(text)")
+        if computerActionLog.count > 40 {
+            computerActionLog.removeFirst(computerActionLog.count - 40)
+        }
+    }
+
+    func elevateVirtualWindowIfNeeded() {
+        guard isComputerTakeoverActive, settings.editorMode == .virtual else { return }
+        guard let window = virtualManagedWindow ?? mainWindow else { return }
+        virtualManagedWindow = window
+        if !virtualWindowElevated {
+            savedWindowLevel = window.level
+            window.level = .floating
+            window.collectionBehavior.insert(.canJoinAllSpaces)
+            window.hidesOnDeactivate = false
+            virtualWindowElevated = true
+        }
+        window.orderFrontRegardless()
+    }
+
+    private func restoreVirtualWindowPresentation() {
+        guard let window = virtualManagedWindow else {
+            virtualWindowElevated = false
+            savedWindowLevel = nil
+            return
+        }
+        window.ignoresMouseEvents = false
+        if virtualWindowElevated {
+            window.level = savedWindowLevel ?? .normal
+            window.collectionBehavior.remove(.canJoinAllSpaces)
+        }
+        virtualManagedWindow = nil
+        savedWindowLevel = nil
+        virtualWindowElevated = false
+    }
+
+    private func setSyntheticInputPassThrough(_ active: Bool) {
+        guard let window = virtualManagedWindow else { return }
+        if isComputerTakeoverActive, settings.editorMode == .virtual, virtualWindowElevated {
+            window.ignoresMouseEvents = active
+        } else {
+            window.ignoresMouseEvents = false
+        }
+    }
+
+    func updateDockAnchor(_ screenRect: NSRect?) {
+        if let old = dockAnchorScreenRect, let new = screenRect,
+           abs(old.minX - new.minX) < 0.5,
+           abs(old.minY - new.minY) < 0.5,
+           abs(old.width - new.width) < 0.5,
+           abs(old.height - new.height) < 0.5 {
+            return
+        }
+        dockAnchorScreenRect = screenRect
+        if settings.editorMode == .sideBySide {
+            defaultAppController.updateDockAnchor(screenRect)
+        }
+    }
+
+    func retryDefaultAppLayout() {
+        if defaultAppStatus == .needsAccessibility {
+            DefaultAppWindowController.openAccessibilitySettings()
+        } else if defaultAppStatus == .needsScreenRecording {
+            _ = ScreenCaptureService.requestAuthorization()
+            ScreenCaptureService.openScreenRecordingSettings()
+        } else {
+            Task { await arrangeCurrentFileInDefaultApp(forceOpen: false) }
+        }
+    }
+
+    func openAccessibilitySettings() {
+        DefaultAppWindowController.openAccessibilitySettings()
+    }
+
+    func openScreenRecordingSettings() {
+        _ = ScreenCaptureService.requestAuthorization()
+        ScreenCaptureService.openScreenRecordingSettings()
+    }
+
+    // MARK: - 应用窗口区 interaction forwarding
+
+    func virtualWindowMouseDown(at point: CGPoint, button: VirtualWindowMouseButton, clickCount: Int, modifiers: NSEvent.ModifierFlags) {
+        defaultAppController.handleVirtualMouseDown(at: point, button: button, clickCount: clickCount, modifiers: modifiers)
+    }
+
+    func virtualWindowMouseDragged(at point: CGPoint, button: VirtualWindowMouseButton, modifiers: NSEvent.ModifierFlags) {
+        defaultAppController.handleVirtualMouseDragged(at: point, button: button, modifiers: modifiers)
+    }
+
+    func virtualWindowMouseUp(at point: CGPoint, button: VirtualWindowMouseButton, clickCount: Int, modifiers: NSEvent.ModifierFlags) {
+        defaultAppController.handleVirtualMouseUp(at: point, button: button, clickCount: clickCount, modifiers: modifiers)
+    }
+
+    func virtualWindowScroll(at point: CGPoint, deltaX: CGFloat, deltaY: CGFloat, precise: Bool, modifiers: NSEvent.ModifierFlags) {
+        defaultAppController.handleVirtualScroll(at: point, deltaX: deltaX, deltaY: deltaY, precise: precise, modifiers: modifiers)
+    }
+
+    func virtualWindowInsertText(_ text: String) {
+        defaultAppController.handleVirtualInsertText(text)
+    }
+
+    func virtualWindowKeyEvent(keyCode: UInt16, modifiers: NSEvent.ModifierFlags, isCommandLike: Bool) {
+        defaultAppController.handleVirtualKeyEvent(keyCode: keyCode, modifiers: modifiers, isCommandLike: isCommandLike)
+    }
+
+    func reopenVirtualAppWindow() {
+        defaultAppArrangementTask?.cancel()
+        defaultAppArrangementTask = nil
+        lastArrangedLayoutKey = nil
+        defaultAppStatus = .opening
+        virtualAppWindowPhase = .none
+        virtualAppWindowImage = nil
+        Task { await arrangeCurrentFileInDefaultApp(forceOpen: true) }
+    }
+
+    private func handleUserRestoredVirtualWindow(fileURL: URL) {
+        guard settings.editorMode == .appWindow,
+              let ws = currentWorkspace,
+              let file = selectedFile else { return }
+        let selectedURL = workspaceManager.workingCopyURL(workspaceID: ws.id, file: file).standardizedFileURL
+        guard selectedURL == fileURL.standardizedFileURL else { return }
+        settings.editorMode = .preview
+        try? settingsStore.save(settings)
+        defaultAppArrangementTask?.cancel()
+        defaultAppArrangementTask = nil
+        defaultAppStatus = .idle
+        lastArrangedLayoutKey = nil
+        virtualAppWindowImage = nil
+        virtualAppWindowSize = .zero
+        virtualAppWindowPhase = .none
+    }
+
+    private func handleAppBecameActive() async {
+        computerPermissionRevision += 1
+        if pendingComputerTakeover, !isComputerTakeoverActive, computerPermissionsGranted {
+            activateComputerTakeover()
+        }
+        guard settings.editorMode == .appWindow || settings.editorMode == .sideBySide,
+              let file = selectedFile,
+              file.kind.supportsContentModes else { return }
+        guard DefaultAppWindowController.isAccessibilityTrusted(prompt: false) else { return }
+        if case .needsAccessibility = defaultAppStatus {
+            await arrangeCurrentFileInDefaultApp(forceOpen: false)
+        } else if case .needsScreenRecording = defaultAppStatus {
+            if ScreenCaptureService.isAuthorized {
+                await arrangeCurrentFileInDefaultApp(forceOpen: false)
+            }
+        } else if case .failed = defaultAppStatus {
+            // Keep the error visible; the user can press 重试.
+        }
+    }
+
+    private func scheduleEditorModeForSelectedFile(file: WorkspaceFile, workspace: Workspace) {
+        let mode = settings.editorMode
+        guard (mode == .appWindow || mode == .sideBySide), file.kind.supportsContentModes else {
+            defaultAppArrangementTask?.cancel()
+            defaultAppArrangementTask = nil
+            defaultAppController.suspendCurrentPresentation()
+            defaultAppStatus = .idle
+            lastArrangedLayoutKey = nil
+            virtualAppWindowImage = nil
+            virtualAppWindowSize = .zero
+            virtualAppWindowPhase = .none
+            return
+        }
+        let url = workspaceManager.workingCopyURL(workspaceID: workspace.id, file: file)
+        if mode == .appWindow, defaultAppController.isVirtualWindowActive(for: url) {
+            return
+        }
+        let key = layoutKey(workspaceID: workspace.id, fileID: file.id, mode: mode)
+        if mode == .sideBySide,
+           lastArrangedLayoutKey == key,
+           defaultAppController.managedElement != nil {
+            defaultAppController.updateDockAnchor(dockAnchorScreenRect)
+            return
+        }
+        if lastArrangedLayoutKey != nil || defaultAppController.hasActivePresentation {
+            defaultAppArrangementTask?.cancel()
+            defaultAppArrangementTask = nil
+            if mode == .appWindow {
+                defaultAppController.parkActiveVirtualWindow()
+            } else {
+                defaultAppController.detach(restoreSplit: true)
+            }
+            defaultAppStatus = .idle
+            lastArrangedLayoutKey = nil
+            virtualAppWindowImage = nil
+            virtualAppWindowSize = .zero
+            virtualAppWindowPhase = .none
+        }
+        Task { await arrangeCurrentFileInDefaultApp(forceOpen: true) }
+    }
+
+    private func arrangeCurrentFileInDefaultApp(forceOpen: Bool) async {
+        guard let ws = currentWorkspace,
+              let file = selectedFile,
+              file.kind.supportsContentModes else { return }
+        let mode = settings.editorMode
+        guard mode == .appWindow || mode == .sideBySide else { return }
+        let wsID = ws.id
+        let fileID = file.id
+        let url = workspaceManager.workingCopyURL(workspaceID: wsID, file: file)
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            defaultAppStatus = .failed("工作区副本不存在")
+            return
+        }
+        let key = layoutKey(workspaceID: wsID, fileID: fileID, mode: mode)
+        if !forceOpen, mode == .sideBySide, lastArrangedLayoutKey == key, defaultAppController.managedElement != nil {
+            defaultAppController.updateDockAnchor(dockAnchorScreenRect)
+            return
+        }
+
+        defaultAppArrangementTask?.cancel()
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            if !DefaultAppWindowController.isAccessibilityTrusted(prompt: false) {
+                self.defaultAppStatus = .needsAccessibility
+                self.lastArrangedLayoutKey = nil
+                if !self.hasPromptedAccessibility {
+                    self.hasPromptedAccessibility = true
+                    _ = DefaultAppWindowController.isAccessibilityTrusted(prompt: true)
+                }
+                return
+            }
+            if mode == .appWindow && !ScreenCaptureService.isAuthorized {
+                self.defaultAppStatus = .needsScreenRecording
+                self.lastArrangedLayoutKey = nil
+                if !self.hasPromptedScreenRecording {
+                    self.hasPromptedScreenRecording = true
+                    _ = ScreenCaptureService.requestAuthorization()
+                }
+                return
+            }
+            self.defaultAppStatus = .opening
+            do {
+                let info: DefaultAppInfo
+                if mode == .appWindow, let parked = self.defaultAppController.parkedInfo(for: url) {
+                    info = parked
+                } else {
+                    info = try await self.defaultAppController.openInDefaultApp(fileURL: url, activate: mode != .appWindow)
+                }
+                if Task.isCancelled { return }
+                self.observedStamps[self.stampKey(wsID, fileID)] = FileOperations.modificationStamp(of: url)
+                guard self.settings.editorMode == mode,
+                      self.selectedWorkspaceID == wsID,
+                      self.selectedFileID == fileID else { return }
+                let window = self.mainWindow
+                let appName = try await self.defaultAppController.attach(fileURL: url,
+                                                                          mode: mode,
+                                                                          info: info,
+                                                                          sandWorkWindow: window,
+                                                                          dockAnchor: self.dockAnchorScreenRect)
+                if Task.isCancelled { return }
+                guard self.settings.editorMode == mode,
+                      self.selectedWorkspaceID == wsID,
+                      self.selectedFileID == fileID else {
+                    if mode == .sideBySide {
+                        self.defaultAppController.detach(restoreSplit: true)
+                    } else {
+                        self.defaultAppController.parkActiveVirtualWindow()
+                    }
+                    return
+                }
+                self.defaultAppStatus = .arranged(appName: appName)
+                self.lastArrangedLayoutKey = key
+            } catch is CancellationError {
+                return
+            } catch {
+                if Task.isCancelled { return }
+                if case DefaultAppLayoutError.screenRecordingNotTrusted = error {
+                    self.defaultAppStatus = .needsScreenRecording
+                } else {
+                    self.defaultAppStatus = .failed(error.localizedDescription)
+                }
+                self.lastArrangedLayoutKey = nil
+            }
+        }
+        defaultAppArrangementTask = task
+        await task.value
+    }
+
+    private func layoutKey(workspaceID: UUID, fileID: UUID, mode: EditorMode) -> String {
+        "\(workspaceID.uuidString)|\(fileID.uuidString)|\(mode.rawValue)"
+    }
+
+    private var mainWindow: NSWindow? {
+        NSApp.mainWindow ?? NSApp.windows.first { $0.isVisible && $0.canBecomeMain && !($0 is NSPanel) }
     }
 
     private func stampKey(_ workspaceID: UUID, _ fileID: UUID) -> String {
@@ -713,13 +1226,15 @@ final class AppModel: ObservableObject {
 
         let wsID = ws.id
         let rulesSnapshot = globalRules
-        let runner = agentRunner
+        computerController.setVisionEnabled(config.effectiveSupportsVision)
+        let runner = AgentRunner(manager: workspaceManager, maxIterations: settings.maxToolIterations)
         generationTask = Task { [weak self] in
             guard let self else { return }
             let stream = runner.run(workspaceID: wsID,
                                     conversation: updated,
                                     globalRules: rulesSnapshot,
-                                    provider: provider) { [weak self] request in
+                                    provider: provider,
+                                    computerController: self.computerController) { [weak self] request in
                 guard let self else { return false }
                 return await self.askConfirmation(request)
             }
@@ -732,6 +1247,8 @@ final class AppModel: ObservableObject {
                         self.activeToolNote = "正在执行 \(name)：\(detail)"
                     case .toolFinished(let name, let summary):
                         self.activeToolNote = "\(name)：\(summary)"
+                    case .contextCompacted(let omittedMessages):
+                        self.activeToolNote = "已自动压缩较早上下文：省略 \(omittedMessages) 条旧消息以节省 Token（界面完整记录仍保留）"
                     case .turnCompleted(let result):
                         await self.finishTurn(result)
                     }
@@ -856,6 +1373,13 @@ final class AppModel: ObservableObject {
         try? settingsStore.save(settings)
     }
 
+    func setMaxToolIterations(_ value: Int) {
+        let clamped = AppSettings.clampedMaxToolIterations(value)
+        guard settings.maxToolIterations != clamped else { return }
+        settings.maxToolIterations = clamped
+        persistSettings()
+    }
+
     func loadAPIKey(for config: AIProviderConfig) -> String {
         ((try? secretStore.secret(for: config.secretID)) ?? nil) ?? ""
     }
@@ -872,6 +1396,9 @@ final class AppModel: ObservableObject {
                 settings.activeProviderID = config.id
             }
             try settingsStore.save(settings)
+            if settings.activeProviderID == config.id {
+                syncComputerVisionSetting()
+            }
             infoMessage = "已保存模型提供商：\(config.name)"
         } catch {
             errorMessage = error.localizedDescription
@@ -890,5 +1417,6 @@ final class AppModel: ObservableObject {
     func setActiveProvider(_ id: UUID) {
         settings.activeProviderID = id
         try? settingsStore.save(settings)
+        syncComputerVisionSetting()
     }
 }

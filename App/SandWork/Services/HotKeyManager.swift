@@ -1,19 +1,23 @@
 import Foundation
 import Carbon
 
-/// Registers a system-wide hotkey (default ⌥Space) that toggles voice input.
+/// Registers system-wide hotkeys:
+/// - ⌥Space (id 1): toggle voice input
+/// - ⌃⌥⌘. / Ctrl+Option+Command+Period (id 2): immediately stop computer takeover
 final class HotKeyManager {
     static let shared = HotKeyManager()
 
-    private var hotKeyRef: EventHotKeyRef?
+    private var hotKeyRefs: [EventHotKeyRef] = []
     private var eventHandler: EventHandlerRef?
-    private var callback: (() -> Void)?
+    private var voiceCallback: (() -> Void)?
+    private var stopTakeoverCallback: (() -> Void)?
 
     private init() {}
 
-    func register(callback: @escaping () -> Void) {
+    func register(callback: @escaping () -> Void, stopTakeover: (() -> Void)? = nil) {
         unregister()
-        self.callback = callback
+        self.voiceCallback = callback
+        self.stopTakeoverCallback = stopTakeover
 
         var eventType = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
         let selfPointer = Unmanaged.passUnretained(self).toOpaque()
@@ -27,29 +31,40 @@ final class HotKeyManager {
                               MemoryLayout<EventHotKeyID>.size,
                               nil,
                               &hotKeyID)
-            if hotKeyID.id == 1 {
-                let manager = Unmanaged<HotKeyManager>.fromOpaque(userData).takeUnretainedValue()
+            let manager = Unmanaged<HotKeyManager>.fromOpaque(userData).takeUnretainedValue()
+            switch hotKeyID.id {
+            case 1:
                 DispatchQueue.main.async {
-                    manager.callback?()
+                    manager.voiceCallback?()
                 }
+            case 2:
+                DispatchQueue.main.async {
+                    manager.stopTakeoverCallback?()
+                }
+            default:
+                break
             }
             return noErr
         }, 1, &eventType, selfPointer, &eventHandler)
 
-        let hotKeyID = EventHotKeyID(signature: OSType(0x5344574B), id: 1) // "SDWK"
-        RegisterEventHotKey(UInt32(kVK_Space),
-                            UInt32(optionKey),
-                            hotKeyID,
-                            GetApplicationEventTarget(),
-                            0,
-                            &hotKeyRef)
+        registerHotKey(id: 1, keyCode: UInt32(kVK_Space), modifiers: UInt32(optionKey))
+        registerHotKey(id: 2, keyCode: UInt32(kVK_ANSI_Period), modifiers: UInt32(controlKey | optionKey | cmdKey))
+    }
+
+    private func registerHotKey(id: UInt32, keyCode: UInt32, modifiers: UInt32) {
+        var ref: EventHotKeyRef?
+        let hotKeyID = EventHotKeyID(signature: OSType(0x5344574B), id: id) // "SDWK"
+        let status = RegisterEventHotKey(keyCode, modifiers, hotKeyID, GetApplicationEventTarget(), 0, &ref)
+        if status == noErr, let ref {
+            hotKeyRefs.append(ref)
+        }
     }
 
     func unregister() {
-        if let hotKeyRef {
-            UnregisterEventHotKey(hotKeyRef)
-            self.hotKeyRef = nil
+        for ref in hotKeyRefs {
+            UnregisterEventHotKey(ref)
         }
+        hotKeyRefs.removeAll()
         if let eventHandler {
             RemoveEventHandler(eventHandler)
             self.eventHandler = nil

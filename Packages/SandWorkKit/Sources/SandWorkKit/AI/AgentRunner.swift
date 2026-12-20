@@ -24,6 +24,9 @@ public enum AgentEvent: Sendable {
     case textDelta(String)
     case toolStarted(name: String, detail: String)
     case toolFinished(name: String, summary: String)
+    /// Older messages were summarized out of the model context to save tokens.
+    /// The full transcript remains available in the conversation and interface.
+    case contextCompacted(omittedMessages: Int)
     case turnCompleted(AgentTurnResult)
 }
 
@@ -33,22 +36,42 @@ public final class AgentRunner: @unchecked Sendable {
     public let manager: WorkspaceManager
     public let ruleGuard: RuleGuardEngine
     public let maxIterations: Int
+    public let compactionPolicy: ContextCompactionPolicy
 
-    public init(manager: WorkspaceManager, ruleGuard: RuleGuardEngine = RuleGuardEngine(), maxIterations: Int = 8) {
+    public init(manager: WorkspaceManager,
+                ruleGuard: RuleGuardEngine = RuleGuardEngine(),
+                maxIterations: Int = AppSettings.defaultMaxToolIterations,
+                compactionPolicy: ContextCompactionPolicy = .default) {
         self.manager = manager
         self.ruleGuard = ruleGuard
-        self.maxIterations = maxIterations
+        self.maxIterations = max(1, maxIterations)
+        self.compactionPolicy = compactionPolicy
     }
 
     public func run(workspaceID: UUID,
                     conversation: Conversation,
                     globalRules: [Rule],
                     provider: AIProvider,
+                    computerController: ComputerUseController? = nil,
                     confirmationHandler: @escaping @Sendable (ConfirmationRequest) async -> Bool) -> AsyncThrowingStream<AgentEvent, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
+                // `transcript` is the complete, UI-visible history that gets persisted.
+                // `modelMessages` is the smaller window actually sent to the model; it may
+                // contain folded tool stubs, transient screenshots, or omit summarized prefix.
                 var workingConversation = conversation
-                var messages = conversation.messages
+                var transcript = conversation.messages.map { message -> AIMessage in
+                    var copy = message
+                    copy.images = nil
+                    return copy
+                }
+                var contextSummary = conversation.contextSummary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                var compactedCount = max(0, conversation.contextCompactedCount ?? 0)
+                if compactedCount == 0 || compactedCount > transcript.count || contextSummary.isEmpty {
+                    compactedCount = 0
+                    contextSummary = ""
+                }
+                var modelMessages = Array(transcript.dropFirst(compactedCount))
                 var dirtyFileIDs: Set<UUID> = []
                 var accumulatedText = ""
                 var lastRoundText = ""
@@ -57,6 +80,7 @@ public final class AgentRunner: @unchecked Sendable {
                 let toolbox = AgentToolbox(workspaceID: workspaceID,
                                            manager: manager,
                                            scopedFileIDs: Set(conversation.fileIDs),
+                                           computerController: computerController,
                                            confirmationHandler: confirmationHandler)
 
                 do {
@@ -71,12 +95,65 @@ public final class AgentRunner: @unchecked Sendable {
                             context: RuleGuardContext(
                                 workspaceName: workspace.name,
                                 scopedFiles: scoped.map { .init(name: $0.displayName, kind: $0.kind) }
+                            ),
+                            computerUseEnabled: toolbox.computerToolsEnabled,
+                            computerVisionEnabled: toolbox.computerVisionEnabled
+                        )
+
+                        // Context compression happens before every model call, including
+                        // mid-task tool loops. Deterministic folding is free; only if that
+                        // is insufficient do we spend one model call on a structured summary.
+                        let preFoldTokens = ContextCompactor.estimateRequestTokens(
+                            systemPrompt: systemPrompt,
+                            summary: contextSummary.isEmpty ? nil : contextSummary,
+                            messages: modelMessages,
+                            tools: toolbox.tools
+                        )
+                        var estimatedTokens = preFoldTokens
+                        if preFoldTokens > compactionPolicy.foldTriggerTokens {
+                            _ = ContextCompactor.foldOlderToolResults(
+                                in: &modelMessages,
+                                keepRecentTokens: compactionPolicy.foldKeepRecentTokens,
+                                minCharacters: compactionPolicy.foldMinCharacters
                             )
+                            estimatedTokens = ContextCompactor.estimateRequestTokens(
+                                systemPrompt: systemPrompt,
+                                summary: contextSummary.isEmpty ? nil : contextSummary,
+                                messages: modelMessages,
+                                tools: toolbox.tools
+                            )
+                        }
+                        if estimatedTokens > compactionPolicy.summaryTriggerTokens,
+                           modelMessages.count > 1 {
+                            let cutoff = ContextCompactor.safeCutoffIndex(
+                                in: modelMessages,
+                                keepRecentTokens: compactionPolicy.summaryKeepRecentTokens
+                            )
+                            if cutoff > 0 {
+                                let older = Array(modelMessages.prefix(cutoff))
+                                if let newSummary = await ContextCompactor.summarize(
+                                    olderMessages: older,
+                                    existingSummary: contextSummary.isEmpty ? nil : contextSummary,
+                                    provider: provider,
+                                    policy: compactionPolicy
+                                ) {
+                                    try Task.checkCancellation()
+                                    contextSummary = newSummary
+                                    compactedCount += cutoff
+                                    modelMessages.removeFirst(cutoff)
+                                    continuation.yield(.contextCompacted(omittedMessages: cutoff))
+                                }
+                            }
+                        }
+
+                        let requestMessages = [AIMessage.system(systemPrompt)] + ContextCompactor.buildModelInput(
+                            summary: contextSummary.isEmpty ? nil : contextSummary,
+                            recentMessages: modelMessages
                         )
 
                         var roundText = ""
                         var toolCalls: [ToolCall] = []
-                        for try await event in provider.stream(messages: [.system(systemPrompt)] + messages, tools: toolbox.tools) {
+                        for try await event in provider.stream(messages: requestMessages, tools: toolbox.tools) {
                             try Task.checkCancellation()
                             switch event {
                             case .textDelta(let delta):
@@ -93,7 +170,9 @@ public final class AgentRunner: @unchecked Sendable {
                             }
                         }
                         lastRoundText = roundText
-                        messages.append(.assistant(roundText, toolCalls: toolCalls))
+                        let assistantMessage = AIMessage.assistant(roundText, toolCalls: toolCalls)
+                        modelMessages.append(assistantMessage)
+                        transcript.append(assistantMessage)
 
                         if toolCalls.isEmpty {
                             finished = true
@@ -105,13 +184,22 @@ public final class AgentRunner: @unchecked Sendable {
                             continuation.yield(.toolStarted(name: call.name, detail: AgentRunner.briefArguments(call)))
                             let result = await toolbox.execute(call)
                             dirtyFileIDs.formUnion(result.modifiedFileIDs)
-                            messages.append(.tool(result.content, toolCallID: call.id, name: call.name))
+                            let liveToolMessage = AIMessage.tool(result.content,
+                                                                 toolCallID: call.id,
+                                                                 name: call.name,
+                                                                 images: result.images?.isEmpty == false ? result.images : nil)
+                            modelMessages.append(liveToolMessage)
+                            var persistedToolMessage = liveToolMessage
+                            persistedToolMessage.images = nil
+                            transcript.append(persistedToolMessage)
                             continuation.yield(.toolFinished(name: call.name, summary: String(result.content.prefix(160))))
                         }
                     }
                     if !finished {
                         let note = "（已达到单次回复的最大工具调用轮数，任务停止。）"
-                        messages.append(.assistant(note))
+                        let noteMessage = AIMessage.assistant(note)
+                        modelMessages.append(noteMessage)
+                        transcript.append(noteMessage)
                         accumulatedText += note
                         continuation.yield(.textDelta(note))
                     }
@@ -125,7 +213,9 @@ public final class AgentRunner: @unchecked Sendable {
 
                 let result = AgentRunner.finalize(workspaceID: workspaceID,
                                                   conversation: &workingConversation,
-                                                  messages: messages,
+                                                  messages: transcript,
+                                                  contextSummary: contextSummary,
+                                                  contextCompactedCount: compactedCount,
                                                   dirtyFileIDs: dirtyFileIDs,
                                                   accumulatedText: accumulatedText,
                                                   lastRoundText: lastRoundText,
@@ -143,6 +233,8 @@ public final class AgentRunner: @unchecked Sendable {
     private static func finalize(workspaceID: UUID,
                                  conversation: inout Conversation,
                                  messages: [AIMessage],
+                                 contextSummary: String,
+                                 contextCompactedCount: Int,
                                  dirtyFileIDs: Set<UUID>,
                                  accumulatedText: String,
                                  lastRoundText: String,
@@ -165,7 +257,14 @@ public final class AgentRunner: @unchecked Sendable {
             }
         }
 
-        conversation.messages = messages
+        conversation.messages = messages.map { message -> AIMessage in
+            var clean = message
+            clean.images = nil
+            return clean
+        }
+        let trimmedSummary = contextSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+        conversation.contextSummary = trimmedSummary.isEmpty ? nil : trimmedSummary
+        conversation.contextCompactedCount = trimmedSummary.isEmpty ? nil : min(max(contextCompactedCount, 0), conversation.messages.count)
         conversation.updatedAt = Date()
         if conversation.title == "新对话", let firstUser = messages.first(where: { $0.role == .user }) {
             let line = firstUser.content
@@ -192,6 +291,7 @@ public final class AgentRunner: @unchecked Sendable {
         if let path = args["path"] as? String { return path }
         if let query = args["query"] as? String { return query }
         if let cell = args["cell"] as? String { return cell }
+        if let app = args["app"] as? String { return app }
         return call.name
     }
 }

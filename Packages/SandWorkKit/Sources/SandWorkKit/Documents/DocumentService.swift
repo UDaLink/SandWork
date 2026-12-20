@@ -91,6 +91,30 @@ public final class DocumentService: @unchecked Sendable {
         invalidate(url: url)
     }
 
+    public func inspectStructured(from url: URL, kind: DocumentKind) throws -> String {
+        guard let handler = handler(for: kind) else {
+            throw SandWorkError.unsupportedOperation("不支持查看 \(kind.displayName) 的结构")
+        }
+        return try handler.inspectStructured(from: url)
+    }
+
+    public func applyStructured(operationsJSON: String, to url: URL, kind: DocumentKind) throws -> String {
+        guard let handler = handler(for: kind) else {
+            throw SandWorkError.unsupportedOperation("不支持编辑 \(kind.displayName)")
+        }
+        let result = try handler.applyStructured(operationsJSON: operationsJSON, to: url)
+        invalidate(url: url)
+        return result
+    }
+
+    func supportedConversionTargets(for kind: DocumentKind) -> [String] {
+        FormatConverter.supportedTargets(for: kind)
+    }
+
+    func convert(source: URL, kind: DocumentKind, toExtension targetExtension: String, outputURL: URL) throws -> FormatConverter.ConversionResult {
+        try FormatConverter.convert(source: source, kind: kind, targetExtension: targetExtension, outputURL: outputURL)
+    }
+
     // MARK: - Cache
 
     private func cacheKey(for url: URL) -> String {

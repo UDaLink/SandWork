@@ -129,18 +129,28 @@ public final class WorkspaceManager: @unchecked Sendable {
         return imported
     }
 
-    /// Creates a file inside the workspace on behalf of the AI. No source file is associated.
+    /// Creates a text file inside the workspace on behalf of the AI. No source file is associated.
     @discardableResult
     public func createWorkspaceFile(workspaceID: UUID, name: String, text: String) throws -> WorkspaceFile {
+        let kind = DocumentKind.from(fileName: name)
+        guard kind == .markdown || kind == .plainText || kind == .csv else {
+            throw SandWorkError.unsupportedOperation("文本写入只能新建 Markdown、纯文本或 CSV 文件")
+        }
+        return try createWorkspaceFile(workspaceID: workspaceID, name: name, data: Data(text.utf8))
+    }
+
+    /// Creates an editable document inside the workspace on behalf of the AI or a conversion.
+    @discardableResult
+    public func createWorkspaceFile(workspaceID: UUID, name: String, data: Data) throws -> WorkspaceFile {
         lock.lock(); defer { lock.unlock() }
         var workspace = try loadWorkspace(workspaceID)
         let filesDir = paths.filesDirectory(workspaceID)
         try fm.createDirectory(at: filesDir, withIntermediateDirectories: true)
         let kind = DocumentKind.from(fileName: name)
-        guard kind.isBuiltInEditable else {
-            throw SandWorkError.unsupportedOperation("只能新建 Markdown、纯文本或 CSV 文件")
+        let creatable: Set<DocumentKind> = [.markdown, .plainText, .csv, .docx, .xlsx, .pptx]
+        guard creatable.contains(kind) else {
+            throw SandWorkError.unsupportedOperation("不支持在工作区内新建该类型文件：\(name)")
         }
-        // Reject path components: names are single file names inside files/.
         guard !name.contains("/"), !name.contains("\\"), name != ".", name != "..", !name.isEmpty else {
             throw SandWorkError.pathOutsideWorkspace(name)
         }
@@ -150,7 +160,7 @@ public final class WorkspaceManager: @unchecked Sendable {
             throw SandWorkError.fileAlreadyExists(name)
         }
         let target = try WorkspacePathGuard.resolveForWrite(name, inside: filesDir)
-        try documents.writePlainText(text, to: target, kind: kind)
+        try FileOperations.atomicWrite(data, to: target)
         let hash = try Hashing.sha256Hex(ofFileAt: target)
         let size = try fileSize(of: target)
         try storeObjectIfNeeded(from: target, hash: hash)
@@ -168,6 +178,52 @@ public final class WorkspaceManager: @unchecked Sendable {
         workspace.files.append(file)
         workspace.updatedAt = Date()
         try saveWorkspace(workspace)
+        return file
+    }
+
+    /// Renames a workspace file and its working copy without touching the referenced source file.
+    @discardableResult
+    public func renameFile(workspaceID: UUID, fileID: UUID, newName: String) throws -> WorkspaceFile {
+        lock.lock(); defer { lock.unlock() }
+        var workspace = try loadWorkspace(workspaceID)
+        guard let index = workspace.files.firstIndex(where: { $0.id == fileID }) else {
+            throw SandWorkError.fileNotFound(fileID.uuidString)
+        }
+        var file = workspace.files[index]
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("/"), !trimmed.contains("\\"), trimmed != ".", trimmed != ".." else {
+            throw SandWorkError.pathOutsideWorkspace(newName)
+        }
+        if trimmed == file.displayName { return file }
+        guard !workspace.files.contains(where: { $0.id != fileID && $0.displayName == trimmed }) else {
+            throw SandWorkError.fileAlreadyExists(trimmed)
+        }
+        let filesDir = paths.filesDirectory(workspaceID)
+        let oldURL = filesDir.appendingPathComponent(file.displayName)
+        let newURL = filesDir.appendingPathComponent(trimmed)
+        if fm.fileExists(atPath: newURL.path) {
+            throw SandWorkError.fileAlreadyExists(trimmed)
+        }
+        if fm.fileExists(atPath: oldURL.path) {
+            try fm.moveItem(at: oldURL, to: newURL)
+        }
+        file.displayName = trimmed
+        file.kind = DocumentKind.from(fileName: trimmed)
+        workspace.files[index] = file
+        workspace.updatedAt = Date()
+        try saveWorkspace(workspace)
+        return file
+    }
+
+    /// Writes bytes into an existing working copy (used by format conversion overwrite).
+    public func writeWorkingData(workspaceID: UUID, fileID: UUID, data: Data) throws -> WorkspaceFile {
+        lock.lock(); defer { lock.unlock() }
+        let workspace = try loadWorkspace(workspaceID)
+        guard let file = workspace.file(id: fileID) else {
+            throw SandWorkError.fileNotFound(fileID.uuidString)
+        }
+        let target = try WorkspacePathGuard.resolveForWrite(file.displayName, inside: paths.filesDirectory(workspaceID))
+        try FileOperations.atomicWrite(data, to: target)
         return file
     }
 
